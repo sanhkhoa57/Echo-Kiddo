@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 import tkinter as tk
 from tkinter import messagebox, ttk
 
@@ -33,28 +34,57 @@ def relaunch_as_admin() -> bool:
     """Request UAC elevation on Windows. Returns True if elevated launch was triggered."""
     if sys.platform != "win32":
         return False
-    params = subprocess.list2cmdline(sys.argv[1:]) if not getattr(sys, "frozen", False) else subprocess.list2cmdline(sys.argv[1:])
+    params = subprocess.list2cmdline(sys.argv[1:])
     if not getattr(sys, "frozen", False):
         params = f'"{os.path.abspath(__file__)}" {params}'.strip()
     rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", sys.executable, params, None, 1)
     return int(rc) > 32
 
 
+def _ps_single_quote(value: str) -> str:
+    """Escapes a string safely for PowerShell single-quoted literals."""
+    return "'" + value.replace("'", "''") + "'"
+
+
+def _get_desktop_dir() -> str:
+    """Returns the user's real Desktop folder (handles OneDrive folder redirection)."""
+    if sys.platform == "win32":
+        try:
+            buf = ctypes.create_unicode_buffer(260)
+            # CSIDL_DESKTOPDIRECTORY = 0x0010
+            if ctypes.windll.shell32.SHGetFolderPathW(None, 0x0010, None, 0, buf) == 0 and buf.value:
+                return buf.value
+        except Exception:
+            pass
+    return os.path.join(os.path.expanduser("~"), "Desktop")
+
+
 def _create_shortcut(target_exe: str, arguments: str, shortcut_path: str, description: str) -> None:
     """Create a Windows .lnk shortcut via PowerShell WScript.Shell."""
     ps_script = (
-        f'$s=(New-Object -COM WScript.Shell).CreateShortcut("{shortcut_path}");'
-        f'$s.TargetPath="{target_exe}";'
-        f'$s.Arguments="{arguments}";'
-        f'$s.WorkingDirectory="{os.path.dirname(target_exe)}";'
-        f'$s.Description="{description}";'
-        f'$s.Save()'
+        f"$s=(New-Object -COM WScript.Shell).CreateShortcut({_ps_single_quote(shortcut_path)});"
+        f"$s.TargetPath={_ps_single_quote(target_exe)};"
+        f"$s.Arguments={_ps_single_quote(arguments)};"
+        f"$s.WorkingDirectory={_ps_single_quote(os.path.dirname(target_exe))};"
+        f"$s.Description={_ps_single_quote(description)};"
+        f"$s.Save()"
     )
     subprocess.run(
         ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_script],
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         check=False,
     )
+
+
+def _remove_desktop_shortcuts() -> None:
+    desktop = _get_desktop_dir()
+    for name in ("Echo Kiddo.lnk", "Gỡ Echo Kiddo.lnk"):
+        path = os.path.join(desktop, name)
+        if os.path.exists(path):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
 
 
 def _setup_scheduled_task(exe_path: str) -> None:
@@ -99,11 +129,23 @@ def _stop_running_processes() -> None:
     )
 
 
+def _show_standalone_message(kind: str, text: str) -> None:
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        if kind == "error":
+            messagebox.showerror(APP_NAME, text, parent=root)
+        else:
+            messagebox.showinfo(APP_NAME, text, parent=root)
+    finally:
+        root.destroy()
+
+
 def run_installer_gui() -> int:
     if sys.platform == "win32" and not is_admin():
         if relaunch_as_admin():
             return 0
-        messagebox.showerror(APP_NAME, "Vui lòng chạy trình cài đặt với quyền Administrator.")
+        _show_standalone_message("error", "Vui lòng chạy trình cài đặt với quyền Administrator.")
         return 1
 
     root = tk.Tk()
@@ -158,6 +200,7 @@ def run_installer_gui() -> int:
         def _worker() -> None:
             try:
                 _stop_running_processes()
+                time.sleep(0.5)
                 os.makedirs(INSTALL_DIR, exist_ok=True)
                 target_exe = INSTALLED_EXE
                 if getattr(sys, "frozen", False):
@@ -172,11 +215,15 @@ def run_installer_gui() -> int:
                     rc = run_enroll_cli(code=pairing_code, server_url=server_url)
                     if rc != 0:
                         raise RuntimeError("Ghép đôi thất bại. Kiểm tra lại URL Server hoặc mã 8 ký tự (còn hạn 10 phút).")
+                else:
+                    # Persist updated server_url even when re-installing an already-paired device
+                    from agent.core.agent_db import AgentDatabase
+                    AgentDatabase().save_device_credentials(server_url=server_url)
 
                 root.after(0, lambda: status_var.set("Đang cấu hình tự khởi động cùng Windows..."))
                 if getattr(sys, "frozen", False):
                     _setup_scheduled_task(target_exe)
-                    desktop = os.path.join(os.path.expanduser("~"), "Desktop")
+                    desktop = _get_desktop_dir()
                     _create_shortcut(target_exe, "tray", os.path.join(desktop, "Echo Kiddo.lnk"), f"Mở {APP_NAME}")
                     _create_shortcut(target_exe, "cleanup", os.path.join(desktop, "Gỡ Echo Kiddo.lnk"), "Khôi phục mạng & gỡ cài đặt")
 
@@ -184,6 +231,7 @@ def run_installer_gui() -> int:
                         [target_exe, "agent"],
                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                     )
+                    time.sleep(0.5)
                     subprocess.Popen(
                         [target_exe, "tray"],
                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
@@ -196,10 +244,13 @@ def run_installer_gui() -> int:
 
                 root.after(0, _done)
             except Exception as exc:
+                err_msg = str(exc)
+
                 def _err() -> None:
                     set_busy(False)
-                    status_var.set(f"Lỗi: {exc}")
-                    messagebox.showerror(APP_NAME, str(exc))
+                    status_var.set(f"Lỗi: {err_msg}")
+                    messagebox.showerror(APP_NAME, err_msg)
+
                 root.after(0, _err)
 
         threading.Thread(target=_worker, daemon=True).start()
@@ -214,6 +265,7 @@ def run_installer_gui() -> int:
             try:
                 _stop_running_processes()
                 _remove_scheduled_task()
+                _remove_desktop_shortcuts()
                 from agent.cleanup.ogk_cleanup import perform_clean_rollback
                 perform_clean_rollback(force=True, remove_service=True, delete_data_dir=True)
 
@@ -223,10 +275,13 @@ def run_installer_gui() -> int:
                     messagebox.showinfo(APP_NAME, "Đã khôi phục DNS, trình duyệt và dọn sạch dữ liệu Echo Kiddo.")
                 root.after(0, _done)
             except Exception as exc:
+                err_msg = str(exc)
+
                 def _err() -> None:
                     set_busy(False)
-                    status_var.set(f"Lỗi khi gỡ: {exc}")
-                    messagebox.showerror(APP_NAME, str(exc))
+                    status_var.set(f"Lỗi khi gỡ: {err_msg}")
+                    messagebox.showerror(APP_NAME, err_msg)
+
                 root.after(0, _err)
 
         threading.Thread(target=_worker, daemon=True).start()
@@ -257,12 +312,22 @@ def main() -> int:
         from agent.ui.tray_app import main as tray_main
         return tray_main()
     if cmd == "cleanup":
+        if sys.platform == "win32" and not is_admin():
+            if relaunch_as_admin():
+                return 0
+            if getattr(sys, "frozen", False):
+                _show_standalone_message("error", "Vui lòng chạy công cụ gỡ cài đặt với quyền Administrator.")
+            return 1
+        _stop_running_processes()
+        _remove_scheduled_task()
+        _remove_desktop_shortcuts()
         from agent.cleanup.ogk_cleanup import perform_clean_rollback
         ok = perform_clean_rollback(force=True, remove_service=True, delete_data_dir=True)
         if getattr(sys, "frozen", False):
-            root = tk.Tk()
-            root.withdraw()
-            messagebox.showinfo(APP_NAME, "Đã khôi phục DNS & dọn dẹp Echo Kiddo!" if ok else "Quá trình dọn dẹp gặp lỗi, vui lòng chạy với quyền Admin.")
+            _show_standalone_message(
+                "info" if ok else "error",
+                "Đã khôi phục DNS & dọn dẹp Echo Kiddo!" if ok else "Quá trình dọn dẹp gặp lỗi, vui lòng chạy với quyền Admin.",
+            )
         return 0 if ok else 1
 
     from agent.service.win_service import main as service_main

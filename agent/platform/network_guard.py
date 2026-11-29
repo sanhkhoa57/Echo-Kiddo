@@ -136,8 +136,9 @@ class NetworkDnsGuard:
         if self.db and self.db.has_active_snapshot("NETWORK_DNS"):
             try:
                 existing = json.loads(self.db.get_snapshot("NETWORK_DNS")["data_json"])
-                logger.info("Keeping existing un-restored NETWORK_DNS snapshot")
-                return existing
+                if isinstance(existing, list) and len(existing) > 0:
+                    logger.info("Keeping existing un-restored NETWORK_DNS snapshot")
+                    return existing
             except Exception:
                 pass
         snapshot = self._get_current_adapters_config()

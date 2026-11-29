@@ -3,8 +3,11 @@ Launches OGK-Tray into active interactive user sessions (Session 1+) using WTS A
 Enforces the strict No-Stealth-Mode anti-abuse guardrail:
 If Tray UI fails to display after 3 attempts, switches service to UNPROTECTED_HALT.
 """
+import ctypes
+from ctypes import wintypes
 import logging
 import os
+import subprocess
 import sys
 import time
 from typing import Optional, Callable
@@ -19,8 +22,22 @@ if _IS_WINDOWS:
         import win32process
         import win32con
         import win32profile
+        import win32api
     except ImportError:
         pass
+
+
+def _current_process_session_id() -> Optional[int]:
+    """Returns the Windows Session ID of this process (0 = Service, >=1 = interactive user)."""
+    if not _IS_WINDOWS:
+        return None
+    try:
+        sid = wintypes.DWORD()
+        if ctypes.windll.kernel32.ProcessIdToSessionId(wintypes.DWORD(os.getpid()), ctypes.byref(sid)):
+            return int(sid.value)
+    except Exception:
+        pass
+    return None
 
 
 class SessionAgentLauncher:
@@ -125,11 +142,21 @@ class SessionAgentLauncher:
         return False
 
     def _launch_into_active_session(self) -> bool:
-        """Spawns Tray UI into interactive desktop session using CreateProcessAsUser."""
+        """Spawns Tray UI into the interactive desktop session.
+
+        When running as a Windows Service in Session 0 (LocalSystem), breaks out into
+        the user session via WTSQueryUserToken + CreateProcessAsUser.
+        When already running inside the user's interactive session (e.g. Scheduled Task
+        or console mode), spawns the tray directly without requiring SE_TCB_NAME.
+        """
         if not _IS_WINDOWS:
             logger.debug("Non-windows environment: mock launching Tray UI")
             return True
 
+        user_token = None
+        primary_token = None
+        proc_handle = None
+        thread_handle = None
         try:
             # 1. Enumerate sessions to find active console / interactive session
             sessions = win32ts.WTSEnumerateSessions()
@@ -145,7 +172,20 @@ class SessionAgentLauncher:
                 # No active user logged in
                 return True
 
-            # 2. Get user token for active session
+            # 1b. Already running inside the active interactive session (not Session 0):
+            # WTSQueryUserToken requires SE_TCB_NAME (LocalSystem only), so spawn directly.
+            my_session_id = _current_process_session_id()
+            if my_session_id is not None and my_session_id != 0 and my_session_id == active_session_id:
+                cmd = [sys.executable, "tray"] if getattr(sys, "frozen", False) else [sys.executable, self.tray_path]
+                proc = subprocess.Popen(
+                    cmd,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                logger.info("Launched OGK-Tray directly in Session %d with PID %d", active_session_id, proc.pid)
+                self.awaiting_ready_since = time.monotonic()
+                return True
+
+            # 2. Get user token for active session (Session 0 LocalSystem path)
             user_token = win32ts.WTSQueryUserToken(active_session_id)
 
             # 3. Duplicate token to Primary token
@@ -171,6 +211,7 @@ class SessionAgentLauncher:
                 cmd_line = f'"{python_exe}" "{self.tray_path}"'
 
             # 7. CreateProcessAsUser
+            create_flags = getattr(win32con, "CREATE_NO_WINDOW", 0x08000000) | win32con.CREATE_UNICODE_ENVIRONMENT
             proc_handle, thread_handle, pid, tid = win32process.CreateProcessAsUser(
                 primary_token,
                 None,
@@ -178,7 +219,7 @@ class SessionAgentLauncher:
                 None,
                 None,
                 False,
-                win32con.CREATE_NEW_CONSOLE | win32con.CREATE_UNICODE_ENVIRONMENT,
+                create_flags,
                 env,
                 None,
                 startup
@@ -191,3 +232,10 @@ class SessionAgentLauncher:
         except Exception as e:
             logger.error("CreateProcessAsUser error: %s", e)
             return False
+        finally:
+            for handle in (thread_handle, proc_handle, primary_token, user_token):
+                if handle is not None:
+                    try:
+                        win32api.CloseHandle(handle)
+                    except Exception:
+                        pass

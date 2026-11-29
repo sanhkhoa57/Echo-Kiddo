@@ -606,9 +606,17 @@
   const guardCard = $(".guard");
   const liveDevices = guardCard ? Number(guardCard.dataset.live || 0) : 0;
   const allDevices = guardCard ? Number(guardCard.dataset.total || 0) : 0;
-  function commandSentText(command) {
-    // What is known: the server accepted the command; how many machines had a live channel at page load.
-    return "Máy chủ đã nhận lệnh " + COMMAND_NAME[command] + ". Khi tải trang, " + liveDevices + "/" + allDevices + " máy có kênh lệnh khẩn.";
+  function commandSentText(command, result) {
+    const targets = result && Array.isArray(result.targets) ? result.targets : null;
+    const live = targets ? targets.filter((t) => t.realtime).length : liveDevices;
+    const total = targets ? targets.length : allDevices;
+    const base = live > 0
+      ? "Đã gửi lệnh " + COMMAND_NAME[command] + " trực tiếp tới " + live + "/" + total + " máy."
+      : "Máy chủ đã nhận lệnh " + COMMAND_NAME[command] + " (" + live + "/" + total + " máy đang mở kênh khẩn; máy sẽ nhận khi đồng bộ).";
+    if (command === "UNLOCK") {
+      return base + " Nếu màn hình khóa Windows đang hiện, con có thể đăng nhập lại bình thường.";
+    }
+    return base;
   }
   // One urgent command at a time: the whole group is guarded from confirmation to response,
   // with aria-disabled so the button that started it keeps keyboard focus.
@@ -632,10 +640,10 @@
         if (!ok) return;
       }
       setCommandsBusy(true, button);
-      await api("POST", "/api/v1/commands", {
+      const result = await api("POST", "/api/v1/commands", {
         child_id: CHILD, command, params: button.dataset.params ? JSON.parse(button.dataset.params) : {},
       });
-      toast(commandSentText(command));
+      toast(commandSentText(command, result));
     } catch (err) {
       toast(err.message, "error");
     } finally {

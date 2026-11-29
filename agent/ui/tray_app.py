@@ -56,15 +56,67 @@ def get_user_idle_seconds() -> Optional[float]:
 
 
 def is_workstation_locked() -> Optional[bool]:
-    """True while the Windows lock screen is up (the input desktop is not ours)."""
+    """True while the Windows lock screen is up, False on the active user desktop."""
+    if sys.platform != "win32":
+        return None
     try:
         import ctypes
-        user32 = ctypes.windll.user32
-        desk = user32.OpenInputDesktop(0, False, 0x0100)  # DESKTOP_SWITCHDESKTOP
+        import struct
+        from ctypes import wintypes
+
+        # 1. Official Windows API: WTSQuerySessionInformationW(WTSSessionInfoEx)
+        try:
+            wts = ctypes.WinDLL("wtsapi32", use_last_error=True)
+            wts.WTSQuerySessionInformationW.argtypes = [
+                wintypes.HANDLE, wintypes.DWORD, ctypes.c_int,
+                ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.DWORD),
+            ]
+            wts.WTSQuerySessionInformationW.restype = wintypes.BOOL
+            wts.WTSFreeMemory.argtypes = [ctypes.c_void_p]
+            wts.WTSFreeMemory.restype = None
+
+            pbuf = ctypes.c_void_p()
+            bytes_ret = wintypes.DWORD()
+            # WTS_CURRENT_SERVER_HANDLE=0, WTS_CURRENT_SESSION=-1, WTSSessionInfoEx=25
+            if wts.WTSQuerySessionInformationW(
+                wintypes.HANDLE(0), wintypes.DWORD(0xFFFFFFFF), 25,
+                ctypes.byref(pbuf), ctypes.byref(bytes_ret),
+            ) and pbuf.value:
+                try:
+                    if bytes_ret.value >= 16:
+                        raw = ctypes.string_at(pbuf.value, 16)
+                        level, _sid, _state, session_flags = struct.unpack_from("<IIii", raw, 0)
+                        # On Windows 8/10/11: 0 = WTS_SESSIONSTATE_LOCK, 1 = WTS_SESSIONSTATE_UNLOCK
+                        if level == 1 and session_flags in (0, 1):
+                            return session_flags == 0
+                finally:
+                    wts.WTSFreeMemory(pbuf)
+        except Exception:
+            pass
+
+        # 2. Fallback: OpenInputDesktop(DESKTOP_READOBJECTS) with 64-bit safe HANDLE types.
+        # DESKTOP_READOBJECTS (0x0001) succeeds on the unlocked Default desktop for standard users
+        # (unlike DESKTOP_SWITCHDESKTOP=0x0100 which fails with ERROR_ACCESS_DENIED) and returns
+        # NULL on the secure Winlogon lock screen.
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.OpenInputDesktop.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        user32.OpenInputDesktop.restype = wintypes.HANDLE
+        user32.GetUserObjectInformationW.argtypes = [
+            wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+        ]
+        user32.GetUserObjectInformationW.restype = wintypes.BOOL
+        user32.CloseDesktop.argtypes = [wintypes.HANDLE]
+        user32.CloseDesktop.restype = wintypes.BOOL
+
+        desk = user32.OpenInputDesktop(0, False, 0x0001)  # DESKTOP_READOBJECTS
         if not desk:
             return True
         try:
-            return not bool(user32.SwitchDesktop(desk))
+            buf = ctypes.create_unicode_buffer(128)
+            needed = wintypes.DWORD()
+            if user32.GetUserObjectInformationW(desk, 2, buf, ctypes.sizeof(buf), ctypes.byref(needed)):
+                return buf.value.lower() != "default"
+            return False
         finally:
             user32.CloseDesktop(desk)
     except Exception:
@@ -75,7 +127,10 @@ def lock_workstation() -> bool:
     """Locks the Windows session (same as Win+L). Unsaved work stays open behind it."""
     try:
         import ctypes
-        return bool(ctypes.windll.user32.LockWorkStation())
+        from ctypes import wintypes
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.LockWorkStation.restype = wintypes.BOOL
+        return bool(user32.LockWorkStation())
     except Exception:
         return False
 # warning code from the service -> minutes left
@@ -86,23 +141,37 @@ GRACE_WARNING = "GRACE_PERIOD_60S"
 def create_tray_icon_image(state: str = "active") -> Image.Image:
     """Show the app logo during normal operation and icons for special states."""
     if state == "active":
-        with Image.open(Path(__file__).with_name("echo-kiddo-tray.png")) as logo:
-            return logo.convert("RGBA")
+        candidates = [Path(__file__).with_name("echo-kiddo-tray.png")]
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            candidates.append(Path(meipass) / "agent" / "ui" / "echo-kiddo-tray.png")
+            candidates.append(Path(meipass) / "echo-kiddo-tray.png")
+        for logo_path in candidates:
+            if logo_path.exists():
+                try:
+                    with Image.open(logo_path) as logo:
+                        return logo.convert("RGBA")
+                except Exception as e:
+                    logger.debug("Could not load tray logo %s: %s", logo_path, e)
 
     img = Image.new("RGBA", (64, 64), color=(0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
 
     colors = {
+        "active": (29, 106, 229, 255),   # Brand blue fallback when PNG asset is absent
         "warning": (245, 124, 0, 255),   # Orange
         "locked": (198, 40, 40, 255),    # Red
         "paused": (21, 101, 192, 255),   # Blue
     }
-    fill_color = colors.get(state, (46, 125, 50, 255))
+    fill_color = colors.get(state, (29, 106, 229, 255))
 
     # Draw rounded shield / circle
     draw.ellipse([4, 4, 60, 60], fill=fill_color, outline=(255, 255, 255, 220), width=3)
 
-    if state == "locked":
+    if state == "active":
+        # Draw white check mark inside blue badge
+        draw.line([20, 33, 29, 42, 45, 23], fill=(255, 255, 255, 255), width=5, joint="curve")
+    elif state == "locked":
         # Draw white lock body
         draw.rectangle([22, 28, 42, 46], fill=(255, 255, 255, 255))
         draw.arc([24, 18, 40, 32], start=180, end=0, fill=(255, 255, 255, 255), width=3)
@@ -462,7 +531,7 @@ class TrayApplication:
         def _screen():
             win, body = ui_theme.make_window(
                 f"{APP_NAME} - Hôm nay em đã dùng gì?", "Hôm nay em đã dùng gì?",
-                tone="ok", parent=tk._default_root, topmost=False, width=640,
+                tone="ok", parent=None, topmost=False, width=640,
                 subtitle="Bố mẹ và em cùng xem chung những con số này.",
             )
 

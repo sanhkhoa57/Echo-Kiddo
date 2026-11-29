@@ -39,9 +39,10 @@ def handle_heartbeat(
     # In memory only: it is refreshed by the next heartbeat within 60s after a restart.
     LIVE_USAGE[current_device.id] = {"used_sec": payload.used_sec, "at_utc": now_iso}
 
-    # Update device heartbeat & drift
+    # Update device heartbeat, drift & currently applied policy version
     current_device.last_heartbeat_utc = now_iso
     current_device.last_clock_drift_sec = clock_drift_sec
+    current_device.applied_policy_version = payload.policy_version
     db.commit()
 
     # Latest policy version

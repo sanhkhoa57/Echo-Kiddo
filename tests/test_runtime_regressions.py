@@ -1,0 +1,315 @@
+"""Regression tests for Windows runtime bugs:
+1. Windows ProactorEventLoop UDP DNS proxy death after WSAECONNRESET (ICMP Port Unreachable)
+2. AppController killing EchoKiddo.exe / itself on lock (leaving DNS stuck on 127.0.0.1)
+3. Tray icon fallback when echo-kiddo-tray.png is missing in frozen builds
+4. SessionAgentLauncher direct spawn when already running inside interactive Session 1+
+5. LOCK_NOW cancelling parent_pause and invoking on_lock_now_callback; UNLOCK lifting schedule/quota locks
+6. CommandHub connect flushing pending commands and safe disconnect (not evicting newer WS)
+7. Heartbeat updating Device.applied_policy_version and POST /api/v1/commands reporting realtime status
+8. NetworkDnsGuard ignoring empty cached snapshots
+9. app_launcher safe PowerShell quoting
+"""
+import asyncio
+import json
+import os
+import socket
+import sys
+import tempfile
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import psutil
+import pytest
+from dnslib import DNSRecord, RCODE
+from fastapi.testclient import TestClient
+from sqlalchemy.orm import sessionmaker
+
+from agent.core import app_controller as ac
+from agent.core.agent_db import AgentDatabase
+from agent.core.app_controller import AppController, WHITELISTED_SYSTEM_EXES
+from agent.core.screen_time import ScreenTimeManager
+from agent.dns.dns_proxy import DnsProxyServer, _DnsDatagramProtocol
+from agent.dns.domain_engine import DomainPolicyEngine
+from agent.platform.network_guard import NetworkDnsGuard
+from agent.service import session_launcher as sl
+from agent.sync.server_client import AgentServerClient
+from agent.ui import tray_app
+from agent.app_launcher import _ps_single_quote
+from server.main import app
+from server.models.base import Base
+from server.models.child import Child
+from server.models.database import create_ogk_engine, get_db
+from server.models.device import Device
+from server.models.user import User
+from server.services.command_hub import CommandHub, command_hub
+
+
+class _FakeProc:
+    def __init__(self, pid, name, exe=""):
+        self.pid = pid
+        self.info = {"pid": pid, "name": name, "exe": exe}
+
+    def terminate(self):
+        pass
+
+    def wait(self, timeout=None):
+        pass
+
+    def kill(self):
+        pass
+
+
+@pytest.mark.asyncio
+async def test_dns_proxy_survives_udp_client_port_unreachable():
+    """Closing a UDP client before the reply must never kill the proxy UDP reader on Windows."""
+    engine = DomainPolicyEngine()
+    engine.load_policy([{"domain": "blocked.test", "category": "inappropriate", "action": "block"}])
+    srv = DnsProxyServer(engine=engine, host="127.0.0.1", port=53592, listen_ipv6=False)
+    assert await srv.start() is True
+    try:
+        q = DNSRecord.question("blocked.test", "A").pack()
+        # Trigger ICMP Port Unreachable (WSAECONNRESET on Windows)
+        s1 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s1.sendto(q, ("127.0.0.1", 53592))
+        s1.close()
+        await asyncio.sleep(0.1)
+
+        # Follow-up UDP query must still be answered immediately
+        def _query():
+            s2 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s2.settimeout(1.5)
+            try:
+                s2.sendto(q, ("127.0.0.1", 53592))
+                return s2.recvfrom(4096)[0]
+            finally:
+                s2.close()
+
+        raw = await asyncio.get_running_loop().run_in_executor(None, _query)
+        resp = DNSRecord.parse(raw)
+        assert resp.header.rcode == RCODE.NOERROR
+        assert str(resp.rr[0].rdata) == "0.0.0.0"
+    finally:
+        srv.stop()
+
+
+def test_datagram_protocol_rearms_stalled_proactor_transport():
+    rearmed = []
+
+    class _MockProactorTransport:
+        _closing = False
+        _read_fut = None
+
+        def _loop_reading(self):
+            rearmed.append(True)
+
+    proto = _DnsDatagramProtocol(MagicMock())
+    proto.connection_made(_MockProactorTransport())
+    proto.error_received(ConnectionResetError(10054, "ICMP unreachable"))
+    assert rearmed == [True]
+
+
+def test_app_controller_never_kills_echokiddo_or_self_when_locked(monkeypatch):
+    assert "echokiddo.exe" in WHITELISTED_SYSTEM_EXES
+    assert "echokiddosetup.exe" in WHITELISTED_SYSTEM_EXES
+
+    monkeypatch.setattr(ac, "get_process_session_id", lambda pid: 1)
+    procs = [
+        _FakeProc(os.getpid(), "custom_agent_name.exe"),
+        _FakeProc(9001, "EchoKiddo.exe"),
+        _FakeProc(9002, "EchoKiddoSetup.exe"),
+        _FakeProc(9003, "game_app.exe"),
+    ]
+    monkeypatch.setattr(psutil, "process_iter", lambda attrs: procs)
+    controller = AppController()
+    violations = controller.scan_and_enforce(app_rules=[], is_locked=True, dry_run=True)
+    assert [v["name"] for v in violations] == ["game_app.exe"]
+
+
+def test_tray_icon_active_falls_back_when_png_missing(monkeypatch):
+    monkeypatch.setattr(Path, "exists", lambda self: False)
+    img = tray_app.create_tray_icon_image("active")
+    assert img.size == (64, 64)
+    assert img.mode == "RGBA"
+
+
+def test_is_workstation_locked_does_not_false_positive_on_active_desktop():
+    if sys.platform == "win32":
+        # On an active unlocked Windows desktop, this must NOT falsely report True
+        assert tray_app.is_workstation_locked() is False
+
+
+def test_session_launcher_spawns_directly_when_already_in_interactive_session(monkeypatch):
+    monkeypatch.setattr(sl, "_IS_WINDOWS", True)
+    monkeypatch.setattr(sl, "_current_process_session_id", lambda: 1)
+
+    fake_wts = MagicMock()
+    fake_wts.WTSEnumerateSessions.return_value = [{"SessionId": 1, "State": 0}]
+    fake_wts.WTSQueryUserToken.side_effect = AssertionError("Must not call WTSQueryUserToken in Session 1")
+    monkeypatch.setattr(sl, "win32ts", fake_wts, raising=False)
+
+    launched = []
+
+    class _FakePopen:
+        pid = 4242
+
+        def __init__(self, cmd, **kw):
+            launched.append(cmd)
+
+    monkeypatch.setattr(sl.subprocess, "Popen", _FakePopen)
+
+    launcher = sl.SessionAgentLauncher(tray_script_or_exe_path="tray_app.py")
+    assert launcher._launch_into_active_session() is True
+    assert len(launched) == 1
+    assert launcher.awaiting_ready_since is not None
+
+
+@pytest.mark.asyncio
+async def test_lock_now_overrides_parent_pause_and_unlock_lifts_schedule_and_quota():
+    mgr = ScreenTimeManager()
+    lock_cb_called = []
+    client = AgentServerClient(
+        server_url="http://127.0.0.1:8000",
+        device_id="d1",
+        child_id="c1",
+        screen_time_mgr=mgr,
+        on_lock_now_callback=lambda: lock_cb_called.append(True),
+    )
+
+    # 1. LOCK_NOW must cancel an active parent pause and trigger callback
+    mgr.activate_parent_pause(7200)
+    assert mgr.is_parent_paused() is True
+    await client._execute_command({"command_id": "c1", "command": "LOCK_NOW", "params": {}})
+    assert mgr.is_parent_paused() is False
+    assert mgr.manual_lock_active is True
+    assert lock_cb_called == [True]
+    assert mgr.evaluate_lock_status({})[:2] == (True, "MANUAL_LOCK")
+
+    # 2. UNLOCK during all-blocked schedule opens temporary window so device actually unlocks
+    client.active_policy = {
+        "schedule_matrix_7x48": "0" * 336,
+        "daily_limit_weekday_min": 120,
+        "daily_limit_weekend_min": 120,
+    }
+    await client._execute_command({"command_id": "c2", "command": "UNLOCK", "params": {}})
+    assert mgr.manual_lock_active is False
+    assert mgr.evaluate_lock_status(client.active_policy)[0] is False
+
+    # 3. UNLOCK when daily quota is exhausted grants bonus time so device actually unlocks
+    mgr.cancel_parent_pause()
+    client.active_policy = {
+        "schedule_matrix_7x48": "1" * 336,
+        "daily_limit_weekday_min": 60,
+        "daily_limit_weekend_min": 60,
+    }
+    mgr.used_total_sec = 4000
+    mgr.grace_period_start_monotonic = 0.0  # grace expired
+    assert mgr.evaluate_lock_status(client.active_policy)[:2] == (True, "DAILY_LIMIT_REACHED")
+    await client._execute_command({"command_id": "c3", "command": "UNLOCK", "params": {}})
+    assert mgr.evaluate_lock_status(client.active_policy)[0] is False
+
+
+@pytest.mark.asyncio
+async def test_command_hub_flushes_pending_on_connect_and_guards_disconnect():
+    hub = CommandHub()
+    sent_ws1 = []
+    sent_ws2 = []
+
+    class _WS:
+        def __init__(self, bucket):
+            self.bucket = bucket
+
+        async def accept(self):
+            pass
+
+        async def send_json(self, payload):
+            self.bucket.append(payload)
+
+    # Queue command while offline
+    queued = await hub.send_command("dev-1", "LOCK_NOW", {})
+    ws1 = _WS(sent_ws1)
+    await hub.connect("dev-1", ws1)
+    assert len(sent_ws1) == 1 and sent_ws1[0]["command_id"] == queued["command_id"]
+
+    # Reconnect with ws2 before ws1 finishes disconnecting
+    ws2 = _WS(sent_ws2)
+    await hub.connect("dev-1", ws2)
+    await hub.disconnect("dev-1", ws1)
+    # ws2 must STILL be active!
+    assert hub.is_connected("dev-1") is True
+    assert hub.active_connections["dev-1"] is ws2
+
+
+def test_heartbeat_updates_policy_version_and_commands_report_realtime():
+    fd, path = tempfile.mkstemp(suffix=".db")
+    os.close(fd)
+    engine = create_ogk_engine(f"sqlite:///{path}")
+    Base.metadata.create_all(bind=engine)
+    SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+
+    def override_get_db():
+        db = SessionLocal()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = override_get_db
+    try:
+        with TestClient(app) as client:
+            db = SessionLocal()
+            user = User(email="hb_reg@example.com", password_hash="hash", role="parent")
+            db.add(user)
+            db.commit()
+            child = Child(parent_id=user.id, display_name="Kid")
+            db.add(child)
+            db.commit()
+            dev = Device(child_id=child.id, device_name="PC-1", fingerprint_hash="c" * 64, applied_policy_version=1)
+            db.add(dev)
+            db.commit()
+            user_id, child_id, dev_id = user.id, child.id, dev.id
+            db.close()
+
+            from datetime import timedelta
+            from server.auth.security import create_jwt_token
+
+            parent_tok = create_jwt_token({"sub": user_id, "email": "hb_reg@example.com", "role": "parent"}, timedelta(hours=1))
+            dev_tok = create_jwt_token({"sub": dev_id, "child_id": child_id, "type": "device_access"}, timedelta(minutes=15))
+
+            hb = client.post(
+                "/api/v1/heartbeat",
+                headers={"Authorization": f"Bearer {dev_tok}"},
+                json={"used_sec": 10, "local_utc": "2026-11-29T16:00:00Z", "monotonic_sec": 10.0, "policy_version": 5},
+            )
+            assert hb.status_code == 200
+            db = SessionLocal()
+            assert db.get(Device, dev_id).applied_policy_version == 5
+            db.close()
+
+            cmd_res = client.post(
+                "/api/v1/commands",
+                headers={"Authorization": f"Bearer {parent_tok}"},
+                json={"child_id": child_id, "command": "LOCK_NOW"},
+            )
+            assert cmd_res.status_code == 200
+            targets = cmd_res.json()["targets"]
+            assert len(targets) == 1 and targets[0]["realtime"] is False
+            command_hub.pending_commands.pop(dev_id, None)
+    finally:
+        app.dependency_overrides.clear()
+        engine.dispose()
+        if os.path.exists(path):
+            os.remove(path)
+
+
+def test_network_guard_replaces_empty_snapshot(tmp_path):
+    db = AgentDatabase(tmp_path / "agent.db")
+    db.save_snapshot("NETWORK_DNS", "[]")
+    guard = NetworkDnsGuard(db=db)
+    real = [{"name": "Wi-Fi", "dhcp": True, "dns": ["192.168.1.1"]}]
+    guard._get_current_adapters_config = lambda: real
+    assert guard.capture_and_save_snapshot() == real
+    assert json.loads(db.get_snapshot("NETWORK_DNS")["data_json"]) == real
+
+
+def test_ps_single_quote_escaping():
+    assert _ps_single_quote("C:\\Users\\O'Brien\\Desktop") == "'C:\\Users\\O''Brien\\Desktop'"

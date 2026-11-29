@@ -78,7 +78,11 @@ async def send_urgent_command(
             command=payload.command,
             params=payload.params,
         )
-        dispatched.append({"device_id": dev.id, "command_id": res["command_id"]})
+        dispatched.append({
+            "device_id": dev.id,
+            "command_id": res["command_id"],
+            "realtime": command_hub.is_connected(dev.id),
+        })
 
     # Record AuditLog
     audit = AuditLog(

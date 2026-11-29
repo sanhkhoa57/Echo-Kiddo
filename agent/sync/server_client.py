@@ -46,6 +46,7 @@ class AgentServerClient:
         domain_engine=None,
         db=None,
         http_client: Optional[httpx.AsyncClient] = None,
+        on_lock_now_callback: Optional[Callable[[], None]] = None,
     ):
         self.server_url = server_url.rstrip("/")
         self.device_id = device_id
@@ -61,12 +62,14 @@ class AgentServerClient:
         self.app_controller = app_controller
         self.domain_engine = domain_engine
         self.db = db
+        self.on_lock_now_callback = on_lock_now_callback
 
         self._http_client = http_client
         self.current_policy_version: int = 1
         self.active_policy: Dict[str, Any] = {}
         self.ws_connected: bool = False
         self._running: bool = False
+        self._tasks: set = set()
         # Command ids already executed (pending commands are re-delivered by heartbeat)
         self._executed_command_ids: deque = deque(maxlen=512)
 
@@ -176,21 +179,43 @@ class AgentServerClient:
                 return candidate
         return None
 
+    def _build_ssl_context(self, pinned_der: Optional[bytes] = None):
+        """Builds an SSLContext trusting the pinned cert, or system CAs + optional lab cert.
+
+        Loading certs/server.crt ON TOP OF system default CAs ensures both self-signed lab
+        servers AND public HTTPS tunnels (e.g. Cloudflare Tunnel) verify cleanly.
+        """
+        import ssl
+        if pinned_der:
+            return self._pinned_ssl_context(pinned_der)
+        explicit_ca = os.getenv("OGK_CA_CERT")
+        if explicit_ca and os.path.exists(explicit_ca):
+            ctx = ssl.create_default_context()
+            ctx.load_verify_locations(cafile=explicit_ca)
+            return ctx
+        local_ca = self._ca_bundle()
+        if local_ca:
+            ctx = ssl.create_default_context()
+            try:
+                ctx.load_verify_locations(cafile=local_ca)
+            except Exception as e:
+                logger.debug("Ignoring unreadable local CA %s: %s", local_ca, e)
+            return ctx
+        if os.getenv("OGK_INSECURE_TLS") == "1":
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            return ctx
+        return None
+
     async def get_http_client(self) -> httpx.AsyncClient:
         """Returns shared or new async httpx client supporting custom CA/cert pinning."""
         if self._http_client is not None and not self._http_client.is_closed:
             return self._http_client
         # A new connection pool is only created after the pinned certificate is confirmed
         pinned_der = await self.enforce_certificate_pin()
-        ca_cert = self._ca_bundle()
-        if pinned_der:
-            verify: Any = self._pinned_ssl_context(pinned_der)
-        elif ca_cert:
-            verify = ca_cert
-        elif os.getenv("OGK_INSECURE_TLS") == "1":
-            verify = False
-        else:
-            verify = True
+        ssl_ctx = self._build_ssl_context(pinned_der=pinned_der)
+        verify: Any = ssl_ctx if ssl_ctx is not None else True
         self._http_client = httpx.AsyncClient(timeout=10.0, verify=verify)
         return self._http_client
 
@@ -452,17 +477,37 @@ class AgentServerClient:
 
         if cmd_type == "LOCK_NOW":
             if self.screen_time_mgr:
+                # Cancel any previous parent-pause/unlock override so LOCK_NOW takes effect immediately
+                if hasattr(self.screen_time_mgr, "cancel_parent_pause"):
+                    self.screen_time_mgr.cancel_parent_pause()
                 self.screen_time_mgr.set_manual_lock(True)
             if self.app_controller:
                 self.app_controller.scan_and_enforce(
-                    app_rules=[],
+                    app_rules=self.active_policy.get("app_rules", []),
                     is_locked=True,
                     policy_id=str(self.current_policy_version)
                 )
+            if self.on_lock_now_callback:
+                try:
+                    self.on_lock_now_callback()
+                except Exception as cb_err:
+                    logger.debug("on_lock_now_callback error: %s", cb_err)
 
         elif cmd_type == "UNLOCK":
             if self.screen_time_mgr:
                 self.screen_time_mgr.set_manual_lock(False)
+                # If the schedule or daily quota would still immediately re-lock the PC,
+                # open a temporary override window so the parent's UNLOCK button actually works.
+                still_locked, lock_reason, _ = self.screen_time_mgr.evaluate_lock_status(self.active_policy)
+                if lock_reason == "OUTSIDE_ALLOWED_SCHEDULE":
+                    duration_sec = int(params.get("duration_seconds", 1800))
+                    self.screen_time_mgr.activate_parent_pause(duration_sec)
+                elif (still_locked and lock_reason == "DAILY_LIMIT_REACHED") or lock_reason == "GRACE_PERIOD":
+                    bonus_sec = int(params.get("bonus_seconds", 900))
+                    remaining = self.screen_time_mgr.get_remaining_seconds(self.active_policy)
+                    grant = bonus_sec + max(0, -remaining)
+                    self.screen_time_mgr.add_bonus_time(grant)
+                    self.screen_time_mgr.grace_period_start_monotonic = None
 
         elif cmd_type == "ADD_TIME_15M":
             bonus_sec = params.get("bonus_seconds", 900)
@@ -487,30 +532,25 @@ class AgentServerClient:
 
     async def run_websocket_loop(self) -> None:
         """Maintains persistent WebSocket connection for real-time urgent commands (< 5s) with Exponential Backoff + Jitter."""
-        ws_url = self.server_url.replace("http://", "ws://").replace("https://", "wss://")
-        endpoint = f"{ws_url}/ws/agent/{self.device_id}"
         retry_count = 0
         base_delay = 1.0
         max_delay = 60.0
 
         while self._running:
+            if not self.device_id or not self.access_token:
+                self.load_saved_credentials()
+            if not self.device_id or not self.access_token:
+                await asyncio.sleep(2.0)
+                continue
+
+            ws_url = self.server_url.replace("http://", "ws://").replace("https://", "wss://")
+            endpoint = f"{ws_url}/ws/agent/{self.device_id}"
             try:
                 headers = {"Authorization": f"Bearer {self.access_token}"}
                 ssl_context = None
                 if endpoint.startswith("wss://"):
-                    import ssl
-                    ca_cert = self._ca_bundle()
-                    if ca_cert:
-                        ssl_context = ssl.create_default_context(cafile=ca_cert)
-                    elif os.getenv("OGK_INSECURE_TLS") == "1":
-                        ssl_context = ssl.create_default_context()
-                        ssl_context.check_hostname = False
-                        ssl_context.verify_mode = ssl.CERT_NONE
-
-                if endpoint.startswith("wss://"):
                     pinned_der = await self.enforce_certificate_pin()
-                    if pinned_der:
-                        ssl_context = self._pinned_ssl_context(pinned_der)
+                    ssl_context = self._build_ssl_context(pinned_der=pinned_der)
                 async with websockets.connect(endpoint, additional_headers=headers, ssl=ssl_context) as ws:
                     self.ws_connected = True
                     retry_count = 0  # Reset backoff upon successful connection
@@ -538,15 +578,24 @@ class AgentServerClient:
 
             except Exception as e:
                 self.ws_connected = False
+                # Device access tokens expire every 15m: refresh immediately before reconnecting
+                if self.refresh_token:
+                    try:
+                        if await self.refresh_access_token():
+                            retry_count = 0
+                            await asyncio.sleep(0.5)
+                            continue
+                    except Exception:
+                        pass
                 retry_count += 1
                 import random
                 # Exponential backoff: min(60, base * 2^retries) + random jitter [0.1, 1.0]
                 delay = min(max_delay, base_delay * (2 ** min(retry_count, 6)))
                 jitter = random.uniform(0.1, 1.0)
                 total_sleep = delay + jitter
-                logger.debug(
-                    "WebSocket connection lost: %s. Reconnecting in %.2fs (attempt %d)...",
-                    e, total_sleep, retry_count
+                logger.warning(
+                    "WebSocket connection lost (%s): %s. Reconnecting in %.2fs (attempt %d)...",
+                    endpoint, e, total_sleep, retry_count
                 )
                 await asyncio.sleep(total_sleep)
 
@@ -561,11 +610,11 @@ class AgentServerClient:
             if cached and cached.get("policy"):
                 self._apply_policy(cached["policy"])
 
-        # Start WebSocket task
-        asyncio.create_task(self.run_websocket_loop())
-
-        # Start Heartbeat & Event Sync loop
-        asyncio.create_task(self._sync_worker_loop())
+        # Start WebSocket task and Heartbeat & Event Sync loop (keep strong task references)
+        for coro in (self.run_websocket_loop(), self._sync_worker_loop()):
+            task = asyncio.create_task(coro)
+            self._tasks.add(task)
+            task.add_done_callback(self._tasks.discard)
 
     async def _sync_worker_loop(self) -> None:
         """Background loop running heartbeat and event sync every 60s."""

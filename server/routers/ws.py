@@ -57,6 +57,6 @@ async def agent_websocket_endpoint(
             if msg_type == "COMMAND_ACK":
                 await command_hub.handle_ack(device_id, msg)
     except WebSocketDisconnect:
-        await command_hub.disconnect(device_id)
+        await command_hub.disconnect(device_id, websocket)
     except Exception:
-        await command_hub.disconnect(device_id)
+        await command_hub.disconnect(device_id, websocket)

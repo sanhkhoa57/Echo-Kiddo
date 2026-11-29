@@ -31,12 +31,19 @@ class CommandHub:
         await websocket.accept()
         async with self.lock:
             self.active_connections[device_id] = websocket
-            if device_id not in self.pending_commands:
-                self.pending_commands[device_id] = []
+            queued = list(self.pending_commands.setdefault(device_id, []))
+        # Flush any commands queued while the device was reconnecting
+        for payload in queued:
+            try:
+                await websocket.send_json(payload)
+            except Exception:
+                await self.disconnect(device_id, websocket)
+                break
 
-    async def disconnect(self, device_id: str) -> None:
+    async def disconnect(self, device_id: str, websocket: WebSocket | None = None) -> None:
         async with self.lock:
-            if device_id in self.active_connections:
+            current = self.active_connections.get(device_id)
+            if current is not None and (websocket is None or current is websocket):
                 del self.active_connections[device_id]
 
     def is_connected(self, device_id: str) -> bool:

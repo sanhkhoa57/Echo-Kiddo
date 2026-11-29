@@ -12,6 +12,7 @@ import asyncio
 import logging
 import socket
 import struct
+import sys
 import time
 from typing import Optional, Dict, Tuple, Any, List, Callable
 import psutil
@@ -27,6 +28,34 @@ from agent.dns.domain_engine import (
 )
 
 logger = logging.getLogger("OGK.DnsProxy")
+
+_SIO_UDP_CONNRESET = getattr(socket, "SIO_UDP_CONNRESET", 0x9800000C)
+
+
+def _disable_udp_connreset(sock: Optional[socket.socket]) -> None:
+    """Disables Windows WSAECONNRESET (ICMP Port Unreachable) on UDP sockets.
+
+    Without this, CPython's Windows ProactorEventLoop aborts _loop_reading() on
+    the first ConnectionResetError and permanently stops reading UDP queries.
+    """
+    if sock is None or sys.platform != "win32":
+        return
+    try:
+        sock.ioctl(_SIO_UDP_CONNRESET, False)
+    except Exception as e:
+        logger.debug("Could not disable SIO_UDP_CONNRESET on UDP socket: %s", e)
+
+
+def _create_bound_udp_socket(family: int, host: str, port: int) -> socket.socket:
+    sock = socket.socket(family, socket.SOCK_DGRAM)
+    try:
+        _disable_udp_connreset(sock)
+        sock.bind((host, port))
+        sock.setblocking(False)
+        return sock
+    except Exception:
+        sock.close()
+        raise
 
 DEFAULT_PRIMARY_UPSTREAM = "1.1.1.1"
 DEFAULT_SECONDARY_UPSTREAM = "8.8.8.8"
@@ -221,12 +250,17 @@ class DnsProxyServer:
 
         loop = asyncio.get_running_loop()
 
-        # 1. Start UDP Datagram Listener
+        # 1. Start UDP Datagram Listener (explicit socket with SIO_UDP_CONNRESET disabled on Windows)
         try:
-            self.udp_transport, _ = await loop.create_datagram_endpoint(
-                lambda: _DnsDatagramProtocol(self),
-                local_addr=(self.host, self.port)
-            )
+            udp_sock = _create_bound_udp_socket(socket.AF_INET, self.host, self.port)
+            try:
+                self.udp_transport, _ = await loop.create_datagram_endpoint(
+                    lambda: _DnsDatagramProtocol(self),
+                    sock=udp_sock,
+                )
+            except Exception:
+                udp_sock.close()
+                raise
         except Exception as e:
             logger.error("Failed to start UDP DNS Proxy on %s:%d: %s", self.host, self.port, e)
             self.stop()
@@ -246,9 +280,15 @@ class DnsProxyServer:
         #    point at the proxy instead of leaking to the router.
         if self.listen_ipv6:
             try:
-                self.udp6_transport, _ = await loop.create_datagram_endpoint(
-                    lambda: _DnsDatagramProtocol(self), local_addr=("::1", self.port)
-                )
+                udp6_sock = _create_bound_udp_socket(socket.AF_INET6, "::1", self.port)
+                try:
+                    self.udp6_transport, _ = await loop.create_datagram_endpoint(
+                        lambda: _DnsDatagramProtocol(self),
+                        sock=udp6_sock,
+                    )
+                except Exception:
+                    udp6_sock.close()
+                    raise
                 try:
                     self.tcp6_server = await asyncio.start_server(
                         self._handle_tcp_connection, host="::1", port=self.port
@@ -494,6 +534,7 @@ class DnsProxyServer:
         family = socket.AF_INET6 if ":" in host else socket.AF_INET
         transport, _ = await loop.create_datagram_endpoint(
             _Upstream, remote_addr=(host, port), family=family)
+        _disable_udp_connreset(transport.get_extra_info("socket"))
         try:
             transport.sendto(query_data)
             return await asyncio.wait_for(answer, timeout)
@@ -507,6 +548,7 @@ class DnsProxyServer:
         match the query (late answers, spoofing attempts)."""
         family = socket.AF_INET6 if ":" in host else socket.AF_INET
         sock = socket.socket(family, socket.SOCK_DGRAM)
+        _disable_udp_connreset(sock)
         sock.settimeout(timeout)
         try:
             sock.sendto(query_data, (host, port))
@@ -590,6 +632,19 @@ class _DnsDatagramProtocol(asyncio.DatagramProtocol):
         # Windows reports ICMP "port unreachable" from a client that already left as
         # ConnectionResetError on the listening socket; it must not stop the proxy.
         logger.debug("UDP listener error ignored: %s", exc)
+        # Defense-in-depth for CPython's ProactorEventLoop: _ProactorDatagramTransport
+        # stops scheduling recvfrom() after any OSError; re-arm it if still open.
+        transport = self.transport
+        if (
+            transport is not None
+            and not getattr(transport, "_closing", True)
+            and getattr(transport, "_read_fut", "missing") is None
+            and callable(getattr(transport, "_loop_reading", None))
+        ):
+            try:
+                transport._loop_reading()
+            except Exception as rearm_err:
+                logger.debug("Failed to re-arm UDP reader: %s", rearm_err)
 
     async def _handle_datagram(self, data: bytes, addr: Tuple[str, int]) -> None:
         try:

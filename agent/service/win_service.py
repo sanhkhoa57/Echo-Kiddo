@@ -116,6 +116,7 @@ class OGKServiceCore:
             app_controller=self.app_controller,
             domain_engine=self.domain_engine,
             db=self.db,
+            on_lock_now_callback=self._on_lock_now,
         )
 
         # Session launcher (enforcing No-Stealth-Mode)
@@ -354,9 +355,30 @@ class OGKServiceCore:
         # 6. Start synchronous monitoring loop (Process scanner, Screen time tick, Session check)
         threading.Thread(target=self._run_monitoring_loop, daemon=True).start()
 
+    def _on_lock_now(self) -> None:
+        """Handles immediate LOCK_NOW workstation locking when running in an interactive session."""
+        if self.session_launcher.is_unprotected_halt:
+            return
+        self._record_event_safe("locked", SYSTEM_SUBJECT, duration_sec=0)
+        if not _IS_WINDOWS or os.getenv("OGK_TESTING") == "1":
+            return
+        try:
+            from agent.core.app_controller import get_process_session_id
+            sid = get_process_session_id(os.getpid())
+            if sid is not None and sid != 0:
+                import ctypes
+                ctypes.windll.user32.LockWorkStation()
+        except Exception as e:
+            logger.debug("Direct LockWorkStation skipped: %s", e)
+
     def _run_async_worker(self) -> None:
         """Runs the asyncio loop for DNS Proxy, Heartbeat, and WebSocket."""
-        self._async_loop = asyncio.new_event_loop()
+        if _IS_WINDOWS and hasattr(asyncio, "SelectorEventLoop"):
+            # SelectorEventLoop avoids CPython's ProactorEventLoop UDP _loop_reading
+            # termination on WSAECONNRESET while supporting UDP, TCP, httpx and websockets.
+            self._async_loop = asyncio.SelectorEventLoop()
+        else:
+            self._async_loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self._async_loop)
 
         async def _main_async():

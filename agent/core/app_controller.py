@@ -3,6 +3,7 @@ Scans running processes, verifies SHA-256 with LRU cache, inspects PE Header Ori
 matches against Blocklist/Allowlist and category quotas, and terminates violating processes.
 """
 import os
+import sys
 import hashlib
 import logging
 from collections import OrderedDict
@@ -22,7 +23,7 @@ WHITELISTED_SYSTEM_EXES = {
     "shellexperiencehost.exe", "textinputhost.exe", "applicationframehost.exe",
     "securityhealthsystray.exe", "securityhealthservice.exe", "audiodg.exe",
     "dllhost.exe", "wudfhost.exe", "spoolsv.exe", "msmpeng.exe", "smartscreen.exe",
-    "ogk_service.exe", "ogk_tray.exe"
+    "ogk_service.exe", "ogk_tray.exe", "echokiddo.exe", "echokiddosetup.exe"
 }
 
 
@@ -181,12 +182,21 @@ class AppController:
             if rule.get("original_filename"):
                 rule_by_orig_name[rule["original_filename"].lower()] = rule
 
+        own_pid = os.getpid()
+        own_exe_name = os.path.basename(sys.executable).lower() if getattr(sys, "frozen", False) else ""
+
         for proc in psutil.process_iter(['pid', 'name', 'exe']):
             try:
+                proc_pid = proc.info.get('pid')
                 proc_name = (proc.info.get('name') or "").lower()
                 exe_path = proc.info.get('exe') or ""
 
-                if not proc_name or proc_name in WHITELISTED_SYSTEM_EXES:
+                if (
+                    proc_pid == own_pid
+                    or not proc_name
+                    or proc_name in WHITELISTED_SYSTEM_EXES
+                    or (own_exe_name and proc_name == own_exe_name)
+                ):
                     continue
 
                 # Only compute SHA-256 / PE OriginalFileName if we have rules requiring them
