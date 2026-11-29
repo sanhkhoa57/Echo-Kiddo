@@ -164,8 +164,11 @@ class SessionAgentLauncher:
             startup.lpDesktop = r"winsta0\default"
 
             # 6. Command line
-            python_exe = sys.executable
-            cmd_line = f'"{python_exe}" "{self.tray_path}"'
+            if getattr(sys, "frozen", False):
+                cmd_line = f'"{sys.executable}" tray'
+            else:
+                python_exe = sys.executable
+                cmd_line = f'"{python_exe}" "{self.tray_path}"'
 
             # 7. CreateProcessAsUser
             proc_handle, thread_handle, pid, tid = win32process.CreateProcessAsUser(
