@@ -6,6 +6,7 @@ not two. Tone colour only marks the status dot, meters and notes, never a whole 
 tkinter + Pillow (already required for the tray icon); Pillow draws the anti-aliased pills.
 """
 import tkinter as tk
+from pathlib import Path
 from tkinter import font as tkfont
 from typing import Callable, Optional, Tuple
 
@@ -111,6 +112,7 @@ class PillButton(tk.Canvas):
         self._hover = False
         self._down = False
         self._focus = False
+        self._enabled = True
         self._draw()
         self.bind("<Enter>", lambda e: self._set(hover=True))
         self.bind("<Leave>", lambda e: self._set(hover=False, down=False))
@@ -118,8 +120,24 @@ class PillButton(tk.Canvas):
         self.bind("<ButtonRelease-1>", self._release)
         self.bind("<FocusIn>", lambda e: self._set(focus=True))
         self.bind("<FocusOut>", lambda e: self._set(focus=False))
-        self.bind("<Return>", lambda e: self._cmd())
-        self.bind("<space>", lambda e: self._cmd())
+        self.bind("<Return>", lambda e: self._invoke())
+        self.bind("<space>", lambda e: self._invoke())
+
+    def _invoke(self) -> None:
+        if self._enabled:
+            self._cmd()
+
+    def set_enabled(self, enabled: bool) -> None:
+        """Disabled pills are drawn flat grey and ignore clicks and keys."""
+        self._enabled = bool(enabled)
+        self.configure(cursor="hand2" if self._enabled else "arrow",
+                       takefocus=1 if self._enabled else 0)
+        self._hover = self._down = False
+        self._draw()
+
+    def set_text(self, text: str) -> None:
+        self._text = text
+        self._draw()
 
     def _set(self, hover=None, down=None, focus=None) -> None:
         if hover is not None:
@@ -134,11 +152,13 @@ class PillButton(tk.Canvas):
         was_down = self._down
         self._set(down=False)
         if was_down and 0 <= event.x <= self._bw and 0 <= event.y <= self._bh:
-            self._cmd()
+            self._invoke()
 
     def _draw(self) -> None:
         self.delete("all")
         st = self._st
+        if not self._enabled:
+            st = dict(bg=LOCKED, hover=LOCKED, fg=INK_3, line=RULE)
         fill = st["hover"] if self._hover else st["bg"]
         line = fill if st["bg"] != PAPER else st["line"]
         ring = ""
@@ -155,15 +175,38 @@ class ProgressBar(tk.Canvas):
     def __init__(self, parent: tk.Misc, width: int, color: str = GREEN, height: int = 10, surface: str = PAPER):
         super().__init__(parent, width=width, height=height, bg=surface, highlightthickness=0, bd=0)
         self._bw, self._bh, self._color = width, height, color
+        self._ratio, self._fill = 0.0, None
         self.set(0.0)
+        # Packed with fill="x" the meter is wider than asked: redraw at the real width
+        self.bind("<Configure>", self._on_resize)
+
+    def _on_resize(self, event) -> None:
+        if event.width > 1 and event.width != self._bw:
+            self._bw = event.width
+            self.set(self._ratio, self._fill)
 
     def set(self, ratio: float, color: Optional[str] = None) -> None:
         ratio = max(0.0, min(1.0, ratio))
+        self._ratio, self._fill = ratio, color
         self.delete("all")
         _round_rect(self, 0, 0, self._bw, self._bh, self._bh / 2, fill=LOCKED, outline="")
         if ratio > 0:
             w = max(self._bh, self._bw * ratio)
             _round_rect(self, 0, 0, w, self._bh, self._bh / 2, fill=color or self._color, outline="")
+
+
+LOGO_PATH = Path(__file__).with_name("echo-kiddo-tray.png")
+
+
+def apply_app_icon(win: tk.Misc) -> None:
+    """Echo Kiddo logo in the title bar and taskbar instead of Tk's default feather."""
+    try:
+        with Image.open(LOGO_PATH) as logo:
+            photo = ImageTk.PhotoImage(logo.convert("RGBA"), master=win)
+        win.iconphoto(True, photo)
+        win._ec_icon = photo  # Tk keeps no reference of its own
+    except Exception:
+        pass  # a missing logo must never stop a child-facing dialog from opening
 
 
 def make_window(title: str, heading: str, tone: str = "ok", parent: Optional[tk.Misc] = None,
@@ -172,6 +215,7 @@ def make_window(title: str, heading: str, tone: str = "ok", parent: Optional[tk.
     like a dashboard card. The heading is ink; a small dot beside it carries the tone.
     Returns (window, body) - pack your content into `body`. Escape closes the window."""
     win = tk.Toplevel(parent) if parent is not None else tk.Tk()
+    apply_app_icon(win)
     win.title(title)
     win.configure(bg=GROUND)
     win.resizable(False, False)

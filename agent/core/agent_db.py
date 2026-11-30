@@ -184,6 +184,8 @@ class AgentDatabase:
             columns = {row["name"] for row in conn.execute("PRAGMA table_info(device_credentials)")}
             if "pinned_cert_fingerprint" not in columns:
                 conn.execute("ALTER TABLE device_credentials ADD COLUMN pinned_cert_fingerprint TEXT")
+            if "revoked_at_utc" not in columns:
+                conn.execute("ALTER TABLE device_credentials ADD COLUMN revoked_at_utc TEXT")
 
     # --- 0. Device Credentials Methods ---
     _CREDENTIAL_FIELDS = (
@@ -247,6 +249,29 @@ class AgentDatabase:
         """Removes pairing identity (un-enroll / privacy wipe)."""
         with self.get_connection() as conn:
             conn.execute("DELETE FROM device_credentials;")
+
+    def mark_device_revoked(self) -> None:
+        """The parent unpaired this device: drop its identity, tokens, PIN and cached policy,
+        but remember the revocation so a restart does not start enforcing again."""
+        now = datetime.now(timezone.utc).isoformat()
+        with self.get_connection() as conn:
+            conn.execute("""
+                INSERT INTO device_credentials (id, updated_at_utc, revoked_at_utc) VALUES (1, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    device_id = '', child_id = '', access_token = '', refresh_token = '',
+                    offline_pin_hash = NULL, policy_hmac_secret = NULL,
+                    updated_at_utc = excluded.updated_at_utc,
+                    revoked_at_utc = excluded.revoked_at_utc;
+            """, (now, now))
+            conn.execute("DELETE FROM cached_policy;")
+
+    def is_device_revoked(self) -> bool:
+        """True after an unpair, until this device is paired again (a new device_id is saved)."""
+        with self.get_connection() as conn:
+            row = conn.execute(
+                "SELECT device_id, revoked_at_utc FROM device_credentials WHERE id = 1;"
+            ).fetchone()
+        return bool(row and row["revoked_at_utc"] and not row["device_id"])
 
     # --- 1. Policy Cache Methods ---
     def save_cached_policy(self, version: int, policy_json: str, signature: str, fetched_at_utc: str | None = None) -> None:

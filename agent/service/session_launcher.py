@@ -64,11 +64,36 @@ class SessionAgentLauncher:
         # Health tracking
         self.consecutive_failed_attempts: int = 0
         self.is_tray_registered: bool = False
+        self.tray_session_id: Optional[int] = None  # session of the registered tray
         self.is_unprotected_halt: bool = False
         self.last_launch_time: float = 0.0
 
-    def mark_tray_ready(self) -> None:
-        """Called when OGK-Tray confirms it is running and tray icon is visible."""
+    def _active_session_id(self) -> Optional[int]:
+        """The session in front of the screen: this process's own one when it runs in a
+        user session, else the first WTSActive session. None when unknown / nobody."""
+        if not _IS_WINDOWS:
+            return None
+        own = _current_process_session_id()
+        if own is not None and own != 0:
+            return own
+        try:
+            for s in win32ts.WTSEnumerateSessions():
+                if s.get("State") == 0 and s.get("SessionId") != 0:
+                    return s.get("SessionId")
+        except Exception:
+            pass
+        return None
+
+    def mark_tray_ready(self, session_id: Optional[int] = None) -> bool:
+        """Called when OGK-Tray confirms it is running and tray icon is visible. A tray
+        left in a switched-away session (Fast User Switching) does not count: the user
+        now at the screen must get a tray of their own. Returns True when accepted."""
+        if session_id is not None:
+            active = self._active_session_id()
+            if active is not None and active != session_id:
+                logger.info("TRAY_READY from inactive session %s ignored (active: %s)", session_id, active)
+                return False
+        self.tray_session_id = session_id
         self.is_tray_registered = True
         self.consecutive_failed_attempts = 0
         self.awaiting_ready_since = None
@@ -76,6 +101,7 @@ class SessionAgentLauncher:
             logger.info("Tray UI reconnected! Clearing UNPROTECTED_HALT.")
             self.is_unprotected_halt = False
         logger.info("Tray UI confirmed visible and healthy.")
+        return True
 
     def mark_tray_disconnected(self) -> None:
         """Called when Tray UI disconnects or crashes."""
@@ -87,7 +113,16 @@ class SessionAgentLauncher:
         Finds active user session and spawns Tray UI if not already registered.
         """
         if self.is_tray_registered:
-            return True
+            if self.tray_session_id is None:
+                return True
+            active = self._active_session_id()
+            if active is None or active == self.tray_session_id:
+                return True
+            # Fast User Switching: the registered tray belongs to the previous user
+            logger.info("Active session changed %s -> %s: launching a tray for it",
+                        self.tray_session_id, active)
+            self.is_tray_registered = False
+            self.tray_session_id = None
 
         if self.is_unprotected_halt:
             # Already in halt state to respect No-Stealth-Mode
@@ -174,11 +209,15 @@ class SessionAgentLauncher:
 
             # 1b. Already running inside the active interactive session (not Session 0):
             # WTSQueryUserToken requires SE_TCB_NAME (LocalSystem only), so spawn directly.
+            # An agent started by the logon task already lives in its user's session: the
+            # tray belongs in that same session, whatever WTSEnumerateSessions lists first.
             my_session_id = _current_process_session_id()
-            if my_session_id is not None and my_session_id != 0 and my_session_id == active_session_id:
+            if my_session_id is not None and my_session_id != 0:
+                active_session_id = my_session_id
                 cmd = [sys.executable, "tray"] if getattr(sys, "frozen", False) else [sys.executable, self.tray_path]
                 proc = subprocess.Popen(
                     cmd,
+                    cwd=os.path.dirname(os.path.abspath(sys.executable)),
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
                 logger.info("Launched OGK-Tray directly in Session %d with PID %d", active_session_id, proc.pid)
@@ -188,12 +227,14 @@ class SessionAgentLauncher:
             # 2. Get user token for active session (Session 0 LocalSystem path)
             user_token = win32ts.WTSQueryUserToken(active_session_id)
 
-            # 3. Duplicate token to Primary token
+            # 3. Duplicate token to Primary token. pywin32 order is
+            #    (token, ImpersonationLevel, DesiredAccess, TokenType); the old call swapped
+            #    the last two and failed, so a SYSTEM service could never show its tray.
             primary_token = win32security.DuplicateTokenEx(
                 user_token,
                 win32security.SecurityIdentification,
+                win32con.MAXIMUM_ALLOWED,
                 win32security.TokenPrimary,
-                win32con.MAXIMUM_ALLOWED
             )
 
             # 4. Prepare environment block
@@ -221,7 +262,7 @@ class SessionAgentLauncher:
                 False,
                 create_flags,
                 env,
-                None,
+                os.path.dirname(os.path.abspath(sys.executable)),  # onedir: _internal sits beside the exe
                 startup
             )
             logger.info("Launched OGK-Tray into Session %d with PID %d", active_session_id, pid)

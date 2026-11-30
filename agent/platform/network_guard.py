@@ -303,16 +303,19 @@ class NetworkDnsGuard:
                 ok = _netsh(f"interface ipv4 set dnsservers name={n} source=static "
                             f"address={dns_servers[0]} register=primary validate=no")
                 for i, sec in enumerate(dns_servers[1:], start=2):
-                    _netsh(f"interface ipv4 add dnsservers name={n} address={sec} index={i} validate=no")
+                    ok = _netsh(f"interface ipv4 add dnsservers name={n} address={sec} index={i} validate=no") and ok
                 logger.info("Restored '%s' to static DNS: %s", name, dns_servers)
 
+            # Every value the snapshot held counts towards success: cleanup deletes the
+            # only copy of the snapshot once restoring reports success
             v6 = [ip for ip in adapter.get("dns6_static", []) or [] if ip != LOOPBACK_V6]
             if v6:
-                _netsh(f"interface ipv6 set dnsservers name={n} source=static "
-                       f"address={v6[0]} register=primary validate=no")
+                ok = _netsh(f"interface ipv6 set dnsservers name={n} source=static "
+                            f"address={v6[0]} register=primary validate=no") and ok
                 for i, sec in enumerate(v6[1:], start=2):
-                    _netsh(f"interface ipv6 add dnsservers name={n} address={sec} index={i} validate=no")
+                    ok = _netsh(f"interface ipv6 add dnsservers name={n} address={sec} index={i} validate=no") and ok
             else:
+                # Best effort: fails harmlessly on adapters where IPv6 is unbound
                 _netsh(f"interface ipv6 set dnsservers name={n} source=dhcp")
             success = success and ok
 

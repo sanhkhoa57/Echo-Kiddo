@@ -25,6 +25,19 @@ WHITELISTED_SYSTEM_EXES = {
     "dllhost.exe", "wudfhost.exe", "spoolsv.exe", "msmpeng.exe", "smartscreen.exe",
     "ogk_service.exe", "ogk_tray.exe", "echokiddo.exe", "echokiddosetup.exe"
 }
+# Our own binary's name: spared by name only when its path cannot be checked
+OWN_EXE_NAMES = {"echokiddo.exe"}
+
+
+def spared_by_name(proc_name: str, exe_path: str) -> bool:
+    """System exes are spared by name. EchoKiddo.exe too, except when the packaged agent can
+    see the path and it is not its own binary: a game renamed to EchoKiddo.exe must not
+    escape a lock (the real agent and tray are spared by full path in is_own_process)."""
+    if proc_name not in WHITELISTED_SYSTEM_EXES:
+        return False
+    if proc_name in OWN_EXE_NAMES and exe_path and getattr(sys, "frozen", False):
+        return False
+    return True
 
 
 def get_process_session_id(pid: int) -> Optional[int]:
@@ -38,6 +51,17 @@ def get_process_session_id(pid: int) -> Optional[int]:
     except Exception:
         pass
     return None
+
+
+def is_own_process(pid: Optional[int], exe_path: str) -> bool:
+    """The agent must never kill itself or its tray: a lock would then leave adapter DNS
+    on 127.0.0.1 with no proxy behind it. The packaged build (EchoKiddo.exe, including the
+    one-file bootloader parent and the tray) is matched by full path, never by name."""
+    if pid == os.getpid():
+        return True
+    if not getattr(sys, "frozen", False) or not exe_path:
+        return False
+    return os.path.normcase(exe_path) == os.path.normcase(sys.executable)
 
 
 def budget_exhausted(category: str, cat_quotas: Dict[str, Any], cat_used: Dict[str, int]) -> Tuple[bool, int]:
@@ -183,7 +207,7 @@ class AppController:
                 rule_by_orig_name[rule["original_filename"].lower()] = rule
 
         own_pid = os.getpid()
-        own_exe_name = os.path.basename(sys.executable).lower() if getattr(sys, "frozen", False) else ""
+        terminated: List[psutil.Process] = []
 
         for proc in psutil.process_iter(['pid', 'name', 'exe']):
             try:
@@ -194,9 +218,10 @@ class AppController:
                 if (
                     proc_pid == own_pid
                     or not proc_name
-                    or proc_name in WHITELISTED_SYSTEM_EXES
-                    or (own_exe_name and proc_name == own_exe_name)
+                    or spared_by_name(proc_name, exe_path)
                 ):
+                    continue
+                if is_own_process(proc.info.get('pid'), exe_path):
                     continue
 
                 # Only compute SHA-256 / PE OriginalFileName if we have rules requiring them
@@ -247,8 +272,8 @@ class AppController:
 
                 if is_blocked:
                     # Terminate the process if not in dry_run
-                    if not dry_run:
-                        self._terminate_process(proc, proc_name, reason)
+                    if not dry_run and self._terminate_process(proc, proc_name, reason):
+                        terminated.append(proc)
 
                     violation = {
                         "pid": proc.info['pid'],
@@ -285,23 +310,38 @@ class AppController:
             except Exception as e:
                 logger.debug("Error inspecting process %s: %s", proc.info.get('pid'), e)
 
+        if terminated:
+            self._reap(terminated)
         if not dry_run:
             self.last_running_categories = running_categories
         return violations
 
-    def _terminate_process(self, proc: psutil.Process, name: str, reason: str) -> None:
-        """Terminates process safely and logs action."""
+    def _terminate_process(self, proc: psutil.Process, name: str, reason: str) -> bool:
+        """Asks the process to exit without waiting. True when it still has to be reaped."""
         try:
             logger.info("Terminating blocked process '%s' (PID %d): %s", name, proc.pid, reason)
             proc.terminate()
-            # Wait up to 1 second before hard kill
-            try:
-                proc.wait(timeout=1.0)
-            except psutil.TimeoutExpired:
-                proc.kill()
+            return True
         except psutil.NoSuchProcess:
             pass
         except psutil.AccessDenied:
             logger.warning("Access denied when trying to terminate '%s' (PID %d)", name, proc.pid)
         except Exception as e:
             logger.error("Failed to terminate process '%s' (PID %d): %s", name, proc.pid, e)
+        return False
+
+    @staticmethod
+    def _reap(procs: List[psutil.Process]) -> None:
+        """One shared 1-second grace period for every terminated process, then a hard kill.
+        Waiting 1 s per process used to freeze the monitoring loop (and the child's timer)
+        for many seconds whenever a lock closed several apps at once."""
+        try:
+            _, alive = psutil.wait_procs(procs, timeout=1.0)
+        except Exception as e:
+            logger.debug("wait_procs failed: %s", e)
+            alive = procs
+        for proc in alive:
+            try:
+                proc.kill()
+            except psutil.Error:
+                pass

@@ -190,6 +190,21 @@ def create_tray_icon_image(state: str = "active") -> Image.Image:
     return img
 
 
+def _own_session_id() -> Optional[int]:
+    """Windows session of this tray process (None off Windows / on failure)."""
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+        sid = wintypes.DWORD()
+        if ctypes.windll.kernel32.ProcessIdToSessionId(wintypes.DWORD(os.getpid()), ctypes.byref(sid)):
+            return int(sid.value)
+    except Exception:
+        pass
+    return None
+
+
 class TrayApplication:
     """Manages the Tray Icon, Background IPC sync, and Tkinter UI Dialogs."""
 
@@ -231,7 +246,9 @@ class TrayApplication:
     def send_tray_ready(self) -> None:
         """Sends TRAY_READY envelope to service to confirm icon is visible."""
         try:
-            self._send(IpcEnvelope(msg_type="TRAY_READY"))
+            # The session id lets the agent tell a stale tray of a switched-away user from
+            # the tray of the user who is in front of the screen now
+            self._send(IpcEnvelope(msg_type="TRAY_READY", payload={"session_id": _own_session_id()}))
             logger.info("Sent TRAY_READY to OGK-Service.")
         except Exception as e:
             logger.debug("Failed sending TRAY_READY: %s", e)
@@ -339,6 +356,8 @@ class TrayApplication:
     def build_tooltip(self) -> str:
         if self.unprotected_halt:
             return f"{APP_NAME} - Đang tạm dừng bảo vệ"
+        if self.lock_reason == "UNPAIRED":
+            return f"{APP_NAME} - Máy đã được gỡ khỏi tài khoản bố mẹ, không còn giới hạn"
         if self.is_parent_paused:
             return f"{APP_NAME} - Bố mẹ đang cho tạm nghỉ"
         if self.is_locked:
@@ -694,6 +713,7 @@ class TrayApplication:
 
     def stop(self) -> None:
         self.running = False
+        self.quit_requested = True  # a stop before icon.run() must still win
         icon = self.tray_icon
         if icon is not None:
             try:
@@ -702,8 +722,70 @@ class TrayApplication:
                 logger.debug("Could not stop tray icon: %s", e)
 
 
+TRAY_MUTEX_NAME = "Local\\EchoKiddoTray"
+_tray_mutex = None  # kept alive for the whole process; Windows frees it on exit
+
+
+def acquire_single_instance() -> bool:
+    """One tray per user session. The installer, the agent's session launcher and the
+    desktop shortcut can all start a tray; any second copy must not add a second icon."""
+    global _tray_mutex
+    if sys.platform != "win32":
+        return True
+    try:
+        import ctypes
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateMutexW.restype = ctypes.c_void_p
+        handle = kernel32.CreateMutexW(None, False, TRAY_MUTEX_NAME)
+        if not handle:
+            return True  # cannot tell: better one extra icon than no icon at all
+        if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+            kernel32.CloseHandle(ctypes.c_void_p(handle))
+            return False
+        _tray_mutex = handle
+    except Exception as e:
+        logger.debug("Single-instance check skipped: %s", e)
+    return True
+
+
+# The installer / cleanup signals this event so the tray removes its own icon. A tray that
+# is killed with TerminateProcess never sends NIM_DELETE, and its stale icon stays next to
+# the new tray's icon until the mouse passes over it: two identical icons after reinstall.
+TRAY_QUIT_EVENT_NAME = "Local\\EchoKiddoTrayQuit"
+
+
+def watch_quit_event(on_quit: Callable[[], None]) -> bool:
+    """Starts a thread that calls on_quit() once TRAY_QUIT_EVENT_NAME is signalled."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateEventW.restype = ctypes.c_void_p
+        # Auto-reset, initially clear: a later tray never sees an old signal
+        handle = kernel32.CreateEventW(None, False, False, TRAY_QUIT_EVENT_NAME)
+        if not handle:
+            return False
+    except Exception as e:
+        logger.debug("Quit event unavailable: %s", e)
+        return False
+
+    def _wait() -> None:
+        INFINITE = 0xFFFFFFFF
+        if kernel32.WaitForSingleObject(ctypes.c_void_p(handle), INFINITE) == 0:
+            logger.info("Installer asked the tray to close; removing the icon.")
+            on_quit()
+
+    threading.Thread(target=_wait, daemon=True, name="tray-quit-event").start()
+    return True
+
+
 def main() -> int:
+    if not acquire_single_instance():
+        logger.info("Tray UI is already running in this session; exiting.")
+        return 0
     app = TrayApplication(headless=False)
+    watch_quit_event(app.stop)
 
     # No-Stealth-Mode: TRAY_READY is only sent once the icon is really on screen. If the
     # icon cannot be shown we exit without confirming, and OGK-Service falls back to
@@ -722,6 +804,9 @@ def main() -> int:
         app.tray_icon = icon
 
         def _on_icon_ready(ic):
+            if getattr(app, "quit_requested", False):
+                ic.stop()
+                return
             ic.visible = True
             app.icon_visible = True
             threading.Thread(target=app.start_background_loop, daemon=True).start()

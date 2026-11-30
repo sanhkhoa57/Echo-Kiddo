@@ -810,6 +810,9 @@ def build_report() -> Path:
         ["test_server_api.py", "Đăng ký, đăng nhập, khóa sau 5 lần sai, IDOR, ghép đôi, đồng bộ lô, WebSocket"],
         ["test_web_dashboard.py", "Trang đăng nhập (CSRF), dashboard, màn hình của trẻ, nhật ký, đăng xuất hủy phiên phía máy chủ, vai trò child-view chỉ đọc"],
         ["test_enforcement_hardening.py", "Ngân sách -1 = không giới hạn, hai bộ đếm độc lập, chỉnh giờ qua nửa đêm, không đụng tiến trình Session 0, Tray báo idle/khóa phiên, khóa Windows khi hết giờ, ACL ProgramData, sự kiện gỡ cài đặt"],
+        ["test_agent_self_protection.py", "Khi khóa máy, agent không tự đóng chính nó và Tray; bản sao đổi tên giống agent vẫn bị đóng"],
+        ["test_installer_tray_startup.py", "Kiểm tra thư mục cài (Duyệt…), sao chép payload có tiến trình, không chạm máy thật khi kiểm thử, GET_AGENT_HEALTH chỉ đọc, heartbeat thử lại 3/6/12 giây, một biểu tượng Khay"],
+        ["test_install_hardening.py", "Tác vụ LocalSystem không giới hạn 72 giờ, DACL named pipe (không cho tạo instance giả), gỡ cài đặt xoá tác vụ trước, giữ agent.db khi khôi phục DNS thất bại, từ chối thư mục cha mà tài khoản thường đổi tên được"],
         ["test_phase1_policy_sync.py", "Hợp đồng HMAC 9 trường giữa máy chủ và agent, enroll và lưu định danh, IPC Tray, duyệt yêu cầu, ghim chứng chỉ"],
         ["test_integration_scenarios.py", "5 kịch bản tích hợp đầu-cuối"],
         ["benchmark_m4.py", "Bài đo M4 chạy ở chế độ ngoại tuyến như một ca kiểm thử"],
@@ -838,6 +841,8 @@ def build_report() -> Path:
         "Mở https://<IP máy chủ>:8000/login trên máy tính hoặc điện thoại, đăng nhập parent@ogk.local / AdminPassword123!.",
         "Trên máy trẻ: tạo mã ghép đôi ở tab Thiết bị, chạy python agent/service/win_service.py enroll --code <MÃ> --server https://<IP>:8000, rồi win_service.py run.",
         "Gỡ sạch: python agent/cleanup/ogk_cleanup.py --pin <PIN> trả DNS và registry về trạng thái ban đầu.",
+        "Cách khác trên máy trẻ: chạy release/EchoKiddoSetup.exe (scripts/build_exe.ps1), chọn thư mục cài bằng nút Duyệt…, nhập URL server và mã ghép đôi; "
+        "thanh tiến trình đi qua 7 bước và chỉ báo xong khi biểu tượng Khay đã hiện và thiết bị trực tuyến trên Dashboard.",
     ])
     doc.add_heading("8.2. Kịch bản demo gợi ý (5 đến 7 phút)", level=2)
     add_table(doc, ["Phút", "Nội dung", "Yêu cầu được chứng minh"], [

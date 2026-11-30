@@ -10,6 +10,7 @@ os.environ["OGK_TESTING"] = "1"
 import hashlib
 import hmac
 import json
+import sys
 import tempfile
 import uuid
 from datetime import datetime
@@ -778,3 +779,72 @@ async def test_certificate_pin_reads_env_and_skips_plain_http(monkeypatch):
     assert client.pinned_cert_fingerprint == "ab" * 32
     client._fetch_peer_cert_der = lambda host, port: pytest.fail("must not dial TLS for http://")
     await client.enforce_certificate_pin()
+
+
+# --------------------------------------------------------------------------- unpairing from the dashboard
+@pytest.mark.asyncio
+async def test_unpair_on_dashboard_releases_agent_and_survives_restart(server, agent_db):
+    """Parent clicks "Gỡ thiết bị": the next sync gets 403, the agent forgets its pairing and
+    cached policy, tells the service, and stays released after a restart until paired again."""
+    client, SessionLocal = server
+    headers, child_id = make_parent_and_child(client, SessionLocal)
+    released = []
+    agent = make_agent(db=agent_db, on_revoked_callback=lambda: released.append(True))
+    data = await agent.enroll(new_pairing_code(client, headers, child_id), FINGERPRINT)
+    assert agent.active_policy and agent_db.get_cached_policy()
+
+    resp = client.post(f"/api/v1/devices/{data['device_id']}/revoke", headers=headers)
+    assert resp.status_code == 200, resp.text
+
+    assert await agent.send_heartbeat() == {}
+    assert agent.revoked and released == [True]
+    assert agent.device_id == "" and agent.access_token == "" and agent.active_policy == {}
+    assert agent_db.get_cached_policy() is None and agent_db.is_device_revoked()
+
+    # Further failures do not call back again
+    await agent.fetch_and_apply_policy()
+    assert released == [True]
+
+    # Restart: still released
+    assert make_agent(db=agent_db).revoked is True
+
+    # Paired again with a fresh code: enforcement may resume
+    again = make_agent(db=agent_db)
+    await again.enroll(new_pairing_code(client, headers, child_id), FINGERPRINT)
+    assert again.revoked is False and not agent_db.is_device_revoked()
+    assert make_agent(db=agent_db).revoked is False
+
+
+def test_service_releases_enforcement_after_unpair(tmp_path):
+    core = make_core(tmp_path)
+    core.screen_time_mgr.set_manual_lock(True)
+
+    core.server_client.handle_revocation()
+
+    status = core._get_session_status()
+    assert status["is_locked"] is False and status["lock_reason"] == "UNPAIRED"
+    assert core._released_after_unpair is True
+    core.net_guard.lock_dns_to_loopback.reset_mock()
+    core._apply_protection()                          # e.g. tray reconnects: must not re-lock
+    core.net_guard.capture_and_save_snapshot.assert_not_called()
+    core.net_guard.lock_dns_to_loopback.assert_not_called()
+    import time as _time
+    for _ in range(50):                               # restore runs on a worker thread
+        if core.net_guard.restore_original_dns.called and core.browser_guard.restore_browser_policies.called:
+            break
+        _time.sleep(0.02)
+    core.net_guard.restore_original_dns.assert_called_once()
+    core.browser_guard.restore_browser_policies.assert_called_once()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="named mutex is Windows-only")
+def test_second_tray_in_same_session_exits(monkeypatch):
+    """Two trays (installer + agent session launcher) used to show two identical icons."""
+    from agent.ui import tray_app
+    monkeypatch.setattr(tray_app, "TRAY_MUTEX_NAME", f"Local\\EchoKiddoTrayTest-{uuid.uuid4().hex}")
+    monkeypatch.setattr(tray_app, "_tray_mutex", None)
+    assert tray_app.acquire_single_instance() is True
+    assert tray_app.acquire_single_instance() is False
+    assert tray_app.main() == 0                       # exits before creating any icon
+    import ctypes
+    ctypes.WinDLL("kernel32").CloseHandle(ctypes.c_void_p(tray_app._tray_mutex))

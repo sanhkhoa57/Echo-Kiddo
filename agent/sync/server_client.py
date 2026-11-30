@@ -23,6 +23,9 @@ from agent.core.policy_verifier import (
 
 logger = logging.getLogger("OGK.ServerClient")
 
+SYNC_INTERVAL_SEC = 60.0     # heartbeat + event batch while the server answers
+SYNC_RETRY_BASE_SEC = 3.0    # first retry after a failed heartbeat; doubles up to 60s
+
 
 class CertificatePinError(RuntimeError):
     """The server presented a certificate other than the pinned one."""
@@ -47,6 +50,7 @@ class AgentServerClient:
         db=None,
         http_client: Optional[httpx.AsyncClient] = None,
         on_lock_now_callback: Optional[Callable[[], None]] = None,
+        on_revoked_callback: Optional[Callable[[], None]] = None,
     ):
         self.server_url = server_url.rstrip("/")
         self.device_id = device_id
@@ -63,11 +67,16 @@ class AgentServerClient:
         self.domain_engine = domain_engine
         self.db = db
         self.on_lock_now_callback = on_lock_now_callback
+        self.on_revoked_callback = on_revoked_callback
+        # The parent unpaired this device: nothing may be enforced until it is paired again
+        self.revoked: bool = False
 
         self._http_client = http_client
         self.current_policy_version: int = 1
         self.active_policy: Dict[str, Any] = {}
         self.ws_connected: bool = False
+        # Last heartbeat reached the server (shown by the installer as "connected")
+        self.last_heartbeat_ok: bool = False
         self._running: bool = False
         self._tasks: set = set()
         # Command ids already executed (pending commands are re-delivered by heartbeat)
@@ -109,8 +118,42 @@ class AgentServerClient:
             self.access_token = self.access_token or creds.get("access_token") or ""
             self.refresh_token = self.refresh_token or creds.get("refresh_token") or ""
             self.device_secret = self.device_secret or creds.get("policy_hmac_secret") or None
+            self.revoked = bool(creds.get("revoked_at_utc")) and not self.device_id
         self._sync_identity()
         return bool(self.device_id and self.access_token)
+
+    def handle_revocation(self) -> None:
+        """Server answered 403: the parent removed this device on the dashboard. Forget the
+        pairing and the cached policy, then let the service release every restriction."""
+        if self.revoked:
+            return
+        logger.warning("This device was unpaired on the parent dashboard: releasing all enforcement.")
+        self.revoked = True
+        self.device_id = self.child_id = self.access_token = self.refresh_token = ""
+        self.device_secret = None
+        self.active_policy = {}
+        if self.domain_engine is not None:
+            try:
+                self.domain_engine.load_policy([])
+            except Exception as e:
+                logger.debug("Could not clear domain rules: %s", e)
+        if self.db is not None and hasattr(self.db, "mark_device_revoked"):
+            try:
+                self.db.mark_device_revoked()
+            except Exception as e:
+                logger.error("Could not record the unpairing in agent.db: %s", e)
+        if self.on_revoked_callback:
+            try:
+                self.on_revoked_callback()
+            except Exception as e:
+                logger.error("on_revoked_callback error: %s", e)
+
+    def _check_revoked(self, resp) -> bool:
+        """Device endpoints return 403 only for a device the parent revoked."""
+        if getattr(resp, "status_code", None) == 403:
+            self.handle_revocation()
+            return True
+        return False
 
     def _persist_credentials(self, *, required: bool = False, **extra: Any) -> None:
         """Saves the current pairing identity to agent.db."""
@@ -263,6 +306,7 @@ class AgentServerClient:
         self.refresh_token = data["refresh_token"]
         if data.get("policy_hmac_secret"):
             self.device_secret = data["policy_hmac_secret"]
+        self.revoked = False
 
         self._sync_identity()
         self._persist_credentials(
@@ -296,6 +340,8 @@ class AgentServerClient:
                 self._persist_credentials()
                 logger.debug("Access token refreshed successfully.")
                 return True
+            elif self._check_revoked(resp):
+                return False
             else:
                 logger.warning("Token refresh rejected: %s", resp.text)
                 return False
@@ -331,6 +377,8 @@ class AgentServerClient:
                 headers = {"Authorization": f"Bearer {self.access_token}"}
                 resp = await client.post(url, json=payload, headers=headers)
 
+        if self.revoked or self._check_revoked(resp):
+            return {}
         if resp.status_code != 200:
             raise RuntimeError(f"Heartbeat failed ({resp.status_code}): {resp.text}")
 
@@ -389,6 +437,8 @@ class AgentServerClient:
                 headers = {"Authorization": f"Bearer {self.access_token}"}
                 resp = await client.post(url, json={"events": clean_events}, headers=headers)
 
+        if self.revoked or self._check_revoked(resp):
+            return 0
         if resp.status_code == 200:
             # Mark uploaded events as synced
             keys = [e["idempotency_key"] for e in clean_events]
@@ -411,6 +461,8 @@ class AgentServerClient:
                 headers = {"Authorization": f"Bearer {self.access_token}"}
                 resp = await client.get(url, headers=headers)
 
+        if self.revoked or self._check_revoked(resp):
+            return False
         if resp.status_code != 200:
             logger.error("Failed to fetch policy (%d): %s", resp.status_code, resp.text)
             return False
@@ -551,7 +603,11 @@ class AgentServerClient:
 
         while self._running:
             if not self.device_id or not self.access_token:
-                self.load_saved_credentials()
+                if self.load_saved_credentials() and self.db:
+                    # Paired again by the installer / `enroll` CLI: pick up its signed policy
+                    cached = self.db.get_cached_policy()
+                    if cached and cached.get("policy"):
+                        self._apply_policy(cached["policy"])
             if not self.device_id or not self.access_token:
                 await asyncio.sleep(2.0)
                 continue
@@ -632,15 +688,36 @@ class AgentServerClient:
             task.add_done_callback(self._tasks.discard)
 
     async def _sync_worker_loop(self) -> None:
-        """Background loop running heartbeat and event sync every 60s."""
+        """Background loop running heartbeat and event sync every 60s.
+
+        The first heartbeat goes out as soon as the device has credentials (also when the
+        installer pairs it after the agent started), and a failed one is retried after
+        3, 6, 12 ... s instead of a flat minute, so the dashboard shows the device online
+        within seconds of installation."""
+        failures = 0
         while self._running:
+            if not self.device_id or not self.access_token:
+                self.load_saved_credentials()
+            if not self.device_id or not self.access_token or self.revoked:
+                await asyncio.sleep(2.0)
+                continue
             try:
-                if self.device_id and self.access_token:
-                    await self.send_heartbeat()
-                    await self.upload_event_batch()
+                await self.send_heartbeat()
+                self.last_heartbeat_ok = True
+                failures = 0
             except Exception as e:
-                logger.debug("Periodic sync error: %s", e)
-            await asyncio.sleep(60.0)
+                self.last_heartbeat_ok = False
+                failures += 1
+                logger.debug("Heartbeat failed (attempt %d): %s", failures, e)
+            if failures == 0:
+                # A rejected event batch must not slow the heartbeat down
+                try:
+                    await self.upload_event_batch()
+                except Exception as e:
+                    logger.debug("Event batch upload failed: %s", e)
+            delay = SYNC_INTERVAL_SEC if failures == 0 else min(
+                SYNC_INTERVAL_SEC, SYNC_RETRY_BASE_SEC * (2 ** (failures - 1)))
+            await asyncio.sleep(delay)
 
     def stop(self) -> None:
         """Stops client tasks."""

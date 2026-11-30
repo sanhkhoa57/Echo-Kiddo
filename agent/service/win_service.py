@@ -118,7 +118,10 @@ class OGKServiceCore:
             domain_engine=self.domain_engine,
             db=self.db,
             on_lock_now_callback=self._on_lock_now,
+            on_revoked_callback=self._on_device_revoked,
         )
+        # True while enforcement is released because the parent unpaired this device
+        self._released_after_unpair: bool = self.server_client.revoked
 
         # Session launcher (enforcing No-Stealth-Mode)
         self.session_launcher = SessionAgentLauncher(
@@ -132,6 +135,7 @@ class OGKServiceCore:
             verify_pin_fn=self._verify_parent_pin,
             on_tray_ready_fn=self._on_tray_ready,
             on_user_activity_fn=self._on_user_activity,
+            get_health_fn=self._get_agent_health,
         )
         self.ipc_server = IpcServer(self.ipc_handler)
 
@@ -204,6 +208,9 @@ class OGKServiceCore:
         if halted:
             # Nothing is enforced while halted; say so honestly
             is_locked, reason, warning = False, "UNPROTECTED_HALT", None
+        elif self.server_client.revoked:
+            # Unpaired by the parent: no limits apply any more
+            is_locked, reason, warning = False, "UNPAIRED", None
 
         try:
             summary = self.db.get_today_usage_summary(limit=5)
@@ -224,6 +231,18 @@ class OGKServiceCore:
             "recent_blocks": recent_blocks,
             "top_apps": summary.get("top_apps", []),
             "top_domains": summary.get("top_domains", []),
+        }
+
+    def _get_agent_health(self) -> dict:
+        """Start-up progress shown by the installer (no side effects, no usage data)."""
+        client = self.server_client
+        return {
+            "tray_registered": self.session_launcher.is_tray_registered,
+            "unprotected_halt": self.session_launcher.is_unprotected_halt,
+            "dns_proxy_running": bool(getattr(self.dns_proxy, "is_running", False)),
+            "enrolled": bool(client.device_id),
+            "server_online": bool(getattr(client, "last_heartbeat_ok", False)),
+            "ws_connected": bool(getattr(client, "ws_connected", False)),
         }
 
     def _handle_request_more_time(self, minutes: int) -> dict:
@@ -284,7 +303,9 @@ class OGKServiceCore:
         """Tray confirmed its icon is visible. Resumes protection if we were halted."""
         was_halted = self.session_launcher.is_unprotected_halt
         self._last_tray_poll_monotonic = time.monotonic()
-        self.session_launcher.mark_tray_ready()
+        session_id = getattr(getattr(self, "ipc_handler", None), "last_tray_session_id", None)
+        if not self.session_launcher.mark_tray_ready(session_id=session_id):
+            return  # a tray of a user who is no longer at the screen
         if was_halted and self.running:
             logger.info("Tray UI is visible again: resuming protection.")
             self._apply_protection()
@@ -315,8 +336,40 @@ class OGKServiceCore:
         # Clear manual locks
         self.screen_time_mgr.set_manual_lock(False)
 
+    def _on_device_revoked(self) -> None:
+        """The parent removed this device on the dashboard: release every restriction and
+        put adapter DNS and browser policies back the way they were."""
+        self._released_after_unpair = True
+        self.screen_time_mgr.set_manual_lock(False)
+
+        def _restore() -> None:
+            try:
+                self.net_guard.restore_original_dns()
+            except Exception as e:
+                logger.error("Failed restoring DNS after unpairing: %s", e)
+            try:
+                self.browser_guard.restore_browser_policies()
+            except Exception as e:
+                logger.error("Failed restoring browser policies after unpairing: %s", e)
+
+        # netsh / registry work must not stall the event loop that answers DNS queries
+        threading.Thread(target=_restore, daemon=True).start()
+
     def _apply_protection(self) -> None:
         """Snapshots the system state, then applies DoH-off and the DNS lock."""
+        if self.server_client.revoked:
+            logger.info("Device is unpaired: system settings are left untouched.")
+            # A reboot while _on_device_revoked was restoring leaves snapshots behind:
+            # finish putting DNS / browser policies back now
+            try:
+                pending = [kind for kind in ("NETWORK_DNS", "BROWSER_REGISTRY")
+                           if self.db.has_active_snapshot(kind)]
+            except Exception:
+                pending = []
+            if pending:
+                logger.info("Finishing the restore interrupted by a restart: %s", ", ".join(pending))
+                self._on_device_revoked()
+            return
         # 1. System Snapshots (an existing un-restored snapshot is never overwritten)
         self.net_guard.capture_and_save_snapshot()
         self.browser_guard.capture_and_save_snapshot()
@@ -334,6 +387,8 @@ class OGKServiceCore:
 
     def _lock_dns_to_proxy(self) -> None:
         """Proxy is up: give it the network's own resolvers as fallback, then lock DNS."""
+        if self.server_client.revoked:
+            return
         self.dns_proxy.set_extra_upstreams(self.net_guard.original_upstreams())
         self.net_guard.lock_ipv6 = bool(getattr(self.dns_proxy, "ipv6_active", False))
         self.net_guard.lock_dns_to_loopback()
@@ -344,11 +399,12 @@ class OGKServiceCore:
         self.running = True
         self._last_tray_poll_monotonic = time.monotonic()
 
-        # 1-3. Snapshot, DoH-off, DNS lock
-        self._apply_protection()
-
-        # 4. Start IPC Pipe Server
+        # IPC first: the tray can confirm its icon (TRAY_READY) while the snapshots and
+        # registry work below are still running, instead of waiting for them
         self.ipc_server.start()
+
+        # Snapshot, DoH-off (the DNS lock itself waits for a running proxy)
+        self._apply_protection()
 
         # 5. Start background async loop for DNS Proxy & Sync Client
         threading.Thread(target=self._run_async_worker, daemon=True).start()
@@ -384,7 +440,11 @@ class OGKServiceCore:
 
         async def _main_async():
             # Start DNS Proxy; only a running proxy may take over the adapters' DNS
-            if await self.dns_proxy.start():
+            proxy_ok = await self.dns_proxy.start()
+            # Heartbeat / policy / WebSocket start now: they do not touch adapter DNS, so
+            # they need not wait for the netsh calls of the lock (seconds on a VM)
+            await self.server_client.start()
+            if proxy_ok:
                 if self.running and not self.session_launcher.is_unprotected_halt:
                     await asyncio.get_running_loop().run_in_executor(None, self._lock_dns_to_proxy)
             else:
@@ -394,8 +454,6 @@ class OGKServiceCore:
                     "Adapter DNS left untouched so the PC keeps Internet access; website "
                     "filtering is unavailable until this is fixed.",
                     conflict.get("process_name", "unknown"), conflict.get("pid"))
-            # Start Server Client
-            await self.server_client.start()
             # Keep loop active
             while self.running:
                 await asyncio.sleep(1.0)
@@ -419,8 +477,27 @@ class OGKServiceCore:
                     time.sleep(1.0)
                     continue
 
+                # Unpaired by the parent: enforce nothing until the device is paired again
+                if self.server_client.revoked:
+                    self._released_after_unpair = True
+                    if now - last_launcher_time >= 3.0:
+                        last_launcher_time = now
+                        self.session_launcher.trigger_launch_if_needed()
+                    time.sleep(1.0)
+                    continue
+                if self._released_after_unpair:
+                    logger.info("Device paired again: resuming protection.")
+                    self._released_after_unpair = False
+                    self._apply_protection()
+
                 # 0. A tray that stopped polling no longer counts as visible
                 self._check_tray_liveness()
+
+                # Session launcher (every 3s) before the process scan, so the very first
+                # pass shows the tray without waiting for a full process enumeration
+                if now - last_launcher_time >= 3.0:
+                    last_launcher_time = now
+                    self.session_launcher.trigger_launch_if_needed()
 
                 # 1. Tick screen time (every ~1s); each running app category has its own counter
                 self.screen_time_mgr.tick(
@@ -446,11 +523,6 @@ class OGKServiceCore:
                         is_locked=is_locked,
                         policy_id=str(self.server_client.current_policy_version)
                     )
-
-                # 4. Session launcher check (every 3s)
-                if now - last_launcher_time >= 3.0:
-                    last_launcher_time = now
-                    self.session_launcher.trigger_launch_if_needed()
 
                 # 5. Anti-tamper DNS check (every 10s), only while our proxy is answering
                 if now - last_tamper_check_time >= 10.0 and self.dns_proxy.is_running:
@@ -494,6 +566,9 @@ if _IS_WINDOWS and "win32serviceutil" in sys.modules:
             self.core.stop()
 
         def SvcDoRun(self):
+            if not acquire_agent_single_instance():
+                logger.info("An Echo Kiddo agent is already running; service exits.")
+                return
             servicemanager.LogMsg(
                 servicemanager.EVENTLOG_INFORMATION_TYPE,
                 servicemanager.PYS_SERVICE_STARTED,
@@ -501,6 +576,36 @@ if _IS_WINDOWS and "win32serviceutil" in sys.modules:
             )
             self.core.start()
             win32event.WaitForSingleObject(self.stop_event, win32event.INFINITE)
+
+
+AGENT_MUTEX_NAME = "Global\\EchoKiddoAgent"
+_agent_mutex = None  # held for the life of the process; Windows frees it on exit
+
+
+def acquire_agent_single_instance() -> bool:
+    """One agent per machine. The logon task, a manual start and a legacy OGKService could
+    otherwise each run an agent, and each agent's session launcher starts its own tray
+    (a second icon) and fights for port 53. Fails open: an unknown state never stops
+    the only agent from running."""
+    global _agent_mutex
+    if not _IS_WINDOWS or os.getenv("OGK_TESTING") == "1":
+        return True
+    try:
+        import ctypes
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateMutexW.restype = ctypes.c_void_p
+        handle = kernel32.CreateMutexW(None, False, AGENT_MUTEX_NAME)
+        err = ctypes.get_last_error()
+        if not handle:
+            # ERROR_ACCESS_DENIED: the mutex exists and belongs to an agent running as SYSTEM
+            return err != 5
+        if err == 183:  # ERROR_ALREADY_EXISTS
+            kernel32.CloseHandle(ctypes.c_void_p(handle))
+            return False
+        _agent_mutex = handle
+    except Exception as e:
+        logger.debug("Agent single-instance check skipped: %s", e)
+    return True
 
 
 def _install_console_close_handler(core: "OGKServiceCore") -> None:
@@ -646,6 +751,9 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if args and args[0] == "run":
         # Standalone runner for testing or dev mode
+        if not acquire_agent_single_instance():
+            logger.info("An Echo Kiddo agent is already running on this PC; exiting.")
+            return 0
         core = OGKServiceCore()
         _install_console_close_handler(core)
         core.start()

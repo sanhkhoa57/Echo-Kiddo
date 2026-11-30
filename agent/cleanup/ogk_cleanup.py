@@ -140,7 +140,22 @@ def perform_clean_rollback(
             return False
         logger.info("Chế độ ép buộc (force=True): Bỏ qua bước nhập PIN.")
 
+    if remove_service:
+        # The agent of a packaged install runs from a LocalSystem task: delete the task and
+        # stop the agent BEFORE restoring, or it would lock DNS to 127.0.0.1 again.
+        from agent import install_core
+        install_core.remove_scheduled_task()
+        install_core.stop_running_processes()
+        if install_core.agent_processes_alive():
+            logger.error("Không dừng được agent Echo Kiddo; chưa khôi phục để tránh bị khóa DNS lại. "
+                         "Hãy chạy lại với quyền Administrator.")
+            return False
+
     db = AgentDatabase(db_path)
+    # Snapshots still waiting to be restored: if restoring one of them fails, agent.db
+    # (which holds the only copy of the original settings) must survive for a retry
+    pending_dns = db.has_active_snapshot("NETWORK_DNS")
+    pending_browser = db.has_active_snapshot("BROWSER_REGISTRY")
 
     # 2. Restore Network Adapter DNS from snapshot
     logger.info("Bước 1/4: Đang khôi phục cấu hình DNS card mạng từ snapshot...")
@@ -178,6 +193,12 @@ def perform_clean_rollback(
             logger.warning("! Cảnh báo khi dừng/hủy dịch vụ: %s", e)
     else:
         logger.info("Bước 4/4: Bỏ qua gỡ Service.")
+
+    restore_failed = (pending_dns and not dns_restored) or (pending_browser and not browser_restored)
+    if restore_failed:
+        logger.error("Khôi phục DNS/trình duyệt chưa thành công: giữ nguyên agent.db (bản snapshot "
+                     "gốc) để chạy lại công cụ gỡ cài đặt với quyền Administrator.")
+        return False
 
     # 6. Delete data directory if requested
     if delete_data_dir:

@@ -22,6 +22,16 @@ PIPE_NAME = r"\\.\pipe\OGKServicePipe"
 FALLBACK_SOCKET_PORT = 54321
 PROTOCOL_VERSION = 1
 
+# Pipe DACL. Without one, a pipe created by LocalSystem gives Everyone READ only, so the
+# tray (a standard user) could not open it for writing, never sent TRAY_READY, and the
+# service fell into UNPROTECTED_HALT. Interactive users get exactly read + write-data
+# (0x12008B = FILE_GENERIC_READ | FILE_WRITE_DATA): no FILE_CREATE_PIPE_INSTANCE, so a
+# child's process cannot squat the pipe name with its own server instance.
+# OW (owner = the account that created the pipe: SYSTEM in production, the developer in
+# console mode) keeps the right to create the next server instance.
+PIPE_SDDL = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;0x12008B;;;IU)"
+PIPE_CLIENT_ACCESS = 0x80000000 | 0x0002   # GENERIC_READ | FILE_WRITE_DATA
+
 _IS_WINDOWS = sys.platform == "win32"
 if _IS_WINDOWS:
     try:
@@ -33,6 +43,20 @@ if _IS_WINDOWS:
         import win32con
     except ImportError:
         pass
+
+
+def build_pipe_security_attributes():
+    """SECURITY_ATTRIBUTES for CreateNamedPipe, or None when pywin32 cannot build them."""
+    try:
+        import pywintypes
+        sd = win32security.ConvertStringSecurityDescriptorToSecurityDescriptor(
+            PIPE_SDDL, win32security.SDDL_REVISION_1)
+        sa = pywintypes.SECURITY_ATTRIBUTES()
+        sa.SECURITY_DESCRIPTOR = sd
+        return sa
+    except Exception as e:
+        logger.warning("Pipe security descriptor unavailable, using the default: %s", e)
+        return None
 
 
 def extract_client_process_sid(pipe_handle) -> Optional[str]:
@@ -151,7 +175,10 @@ class IpcPipeHandler:
         verify_uninstall_fn: Optional[Callable[[str], bool]] = None,
         on_tray_ready_fn: Optional[Callable[[], None]] = None,
         on_user_activity_fn: Optional[Callable[[Dict[str, Any]], None]] = None,
+        get_health_fn: Optional[Callable[[], Dict[str, Any]]] = None,
     ):
+        self.get_health_fn = get_health_fn
+        self.last_tray_session_id: Optional[int] = None
         self.get_status_fn = get_status_fn
         self.on_request_more_time_fn = on_request_more_time_fn
         self.verify_pin_fn = verify_pin_fn
@@ -188,8 +215,20 @@ class IpcPipeHandler:
                 request_id=envelope.request_id,
             )
 
+        elif msg_type == "GET_AGENT_HEALTH":
+            # Read-only start-up progress for the installer. Unlike GET_SESSION_STATUS it
+            # neither drains the tray's warning queue nor counts as a tray liveness poll.
+            health = self.get_health_fn() if self.get_health_fn else {}
+            return IpcEnvelope(
+                msg_type="AGENT_HEALTH_RESPONSE",
+                payload=health,
+                request_id=envelope.request_id,
+            )
+
         elif msg_type == "TRAY_READY":
             # Tray UI reports that tray icon is successfully visible (F5 compliance)
+            session_id = payload.get("session_id") if isinstance(payload, dict) else None
+            self.last_tray_session_id = session_id if isinstance(session_id, int) else None
             if self.on_tray_ready_fn:
                 self.on_tray_ready_fn()
             return IpcEnvelope(
@@ -340,6 +379,7 @@ class IpcServer:
 
     def _run_named_pipe_server(self) -> None:
         first = True
+        security_attrs = build_pipe_security_attributes()
         while self.running:
             try:
                 pipe_handle = win32pipe.CreateNamedPipe(
@@ -350,7 +390,7 @@ class IpcServer:
                     65536,
                     65536,
                     0,
-                    None
+                    security_attrs
                 )
                 if first:
                     self._ready_event.set()
@@ -406,13 +446,28 @@ class IpcClient:
         # Try Named Pipe first if on Windows and requested
         if self.prefer_pipe and _IS_WINDOWS and "win32file" in sys.modules:
             try:
-                handle = win32file.CreateFile(
-                    PIPE_NAME,
-                    win32file.GENERIC_READ | win32file.GENERIC_WRITE,
-                    0, None,
-                    win32file.OPEN_EXISTING,
-                    0, None
-                )
+                pipe_deadline = time.time() + timeout
+                while True:
+                    try:
+                        handle = win32file.CreateFile(
+                            PIPE_NAME,
+                            PIPE_CLIENT_ACCESS,  # GENERIC_WRITE would also ask for create-instance
+                            0, None,
+                            win32file.OPEN_EXISTING,
+                            0, None
+                        )
+                        break
+                    except Exception as e:
+                        # ERROR_PIPE_BUSY (231): every instance is serving another client for
+                        # a moment. Wait for a free one instead of falling back to a socket
+                        # the Windows agent does not listen on (TRAY_READY would be lost).
+                        left_ms = int((pipe_deadline - time.time()) * 1000)
+                        if getattr(e, "winerror", None) != 231 or left_ms <= 0:
+                            raise
+                        try:
+                            win32pipe.WaitNamedPipe(PIPE_NAME, min(left_ms, 500))
+                        except Exception:
+                            time.sleep(0.05)
                 try:
                     win32file.WriteFile(handle, envelope.pack())
                     hr, prefix = win32file.ReadFile(handle, 4)
