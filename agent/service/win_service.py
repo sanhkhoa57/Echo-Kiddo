@@ -18,6 +18,7 @@ import sys
 import threading
 import time
 import uuid
+import httpx
 from collections import deque
 from typing import Optional, Dict, Any, List
 
@@ -39,7 +40,7 @@ from agent.platform.browser_policy import BrowserPolicyGuard
 from agent.platform.bypass_detector import BypassDetector
 from agent.ipc.pipe_protocol import IpcPipeHandler, IpcEnvelope, IpcServer
 from agent.service.session_launcher import SessionAgentLauncher
-from agent.sync.server_client import AgentServerClient
+from agent.sync.server_client import AgentServerClient, CertificatePinError
 
 logger = logging.getLogger("OGK.WinService")
 
@@ -557,24 +558,27 @@ def _say(message: str) -> None:
         print(message.encode("ascii", "replace").decode("ascii"))
 
 
-def run_enroll_cli(
+def pair_device(
     code: str,
     server_url: Optional[str] = None,
     db_path=None,
     http_client=None,
     device_name: Optional[str] = None,
-) -> int:
-    """Pairs this device with the 8-character code shown on the parent dashboard and saves
-    the credentials to agent.db. Touches neither DNS, registry nor the Windows service.
-    Returns a process exit code (0 = paired)."""
+    pinned_cert_fingerprint: Optional[str] = None,
+) -> AgentServerClient:
+    """Enroll and persist the device, surfacing failures to the installer or CLI."""
     code = (code or "").strip().upper()
     if not re.fullmatch(r"[A-Z0-9]{8}", code):
-        _say("Ma ghep doi khong hop le: can dung 8 ky tu chu hoa / so.")
-        return 2
+        raise ValueError("Mã ghép đôi phải gồm đúng 8 chữ cái hoặc chữ số.")
 
     url = (server_url or os.getenv("OGK_SERVER_URL") or DEFAULT_ENROLL_SERVER_URL).rstrip("/")
     db = AgentDatabase(db_path if db_path is not None else DEFAULT_AGENT_DB_PATH)
-    client = AgentServerClient(server_url=url, db=db, http_client=http_client)
+    client = AgentServerClient(server_url=url, db=db, http_client=http_client,
+                               pinned_cert_fingerprint=pinned_cert_fingerprint)
+    if client.pinned_cert_fingerprint:
+        pin = client.pinned_cert_fingerprint.replace(":", "").replace(" ", "")
+        if not re.fullmatch(r"[0-9a-fA-F]{64}", pin) or not url.lower().startswith("https://"):
+            raise ValueError("Dấu vân tay SHA-256 cần 64 ký tự hex và URL HTTPS.")
 
     async def _go():
         try:
@@ -589,6 +593,25 @@ def run_enroll_cli(
 
     try:
         asyncio.run(_go())
+    except CertificatePinError as exc:
+        raise RuntimeError("Chứng chỉ của server không khớp dấu vân tay SHA-256 đã nhập.") from exc
+    except (TimeoutError, httpx.TimeoutException) as exc:
+        raise RuntimeError("Server không phản hồi kịp. Kiểm tra URL và kết nối mạng.") from exc
+    except httpx.ConnectError as exc:
+        if "CERTIFICATE_VERIFY_FAILED" in str(exc):
+            raise RuntimeError("Chứng chỉ HTTPS không hợp lệ với địa chỉ này. Với server lab, "
+                               "kiểm tra URL và nhập SHA-256 từ certs/pinned_cert.sha256 của server.") from exc
+        raise RuntimeError(f"Không kết nối được với {url}. Kiểm tra server và cổng. "
+                           "127.0.0.1 chỉ dùng khi server chạy trên chính máy này.") from exc
+    return client
+
+
+def run_enroll_cli(code: str, server_url=None, db_path=None, http_client=None, device_name=None) -> int:
+    try:
+        client = pair_device(code, server_url, db_path, http_client, device_name)
+    except ValueError as e:
+        _say(str(e))
+        return 2
     except Exception as e:
         _say(f"Ghep doi that bai: {e}")
         return 1

@@ -180,10 +180,15 @@ class AgentDatabase:
                 );
             """)
 
+            conn.execute("BEGIN IMMEDIATE")
+            columns = {row["name"] for row in conn.execute("PRAGMA table_info(device_credentials)")}
+            if "pinned_cert_fingerprint" not in columns:
+                conn.execute("ALTER TABLE device_credentials ADD COLUMN pinned_cert_fingerprint TEXT")
+
     # --- 0. Device Credentials Methods ---
     _CREDENTIAL_FIELDS = (
         "device_id", "child_id", "access_token", "refresh_token",
-        "server_url", "offline_pin_hash", "policy_hmac_secret",
+        "server_url", "offline_pin_hash", "policy_hmac_secret", "pinned_cert_fingerprint",
     )
     # Encrypted at rest with AES-256-GCM (agent/core/field_crypto.py)
     _ENCRYPTED_FIELDS = ("access_token", "refresh_token", "policy_hmac_secret")
@@ -203,6 +208,8 @@ class AgentDatabase:
         current = self.get_device_credentials() or {}
         merged = {k: current.get(k) for k in self._CREDENTIAL_FIELDS}
         merged.update({k: v for k, v in fields.items() if v is not None})
+        if merged["server_url"] != current.get("server_url") and "pinned_cert_fingerprint" not in fields:
+            merged["pinned_cert_fingerprint"] = None
         for required in ("device_id", "child_id", "access_token", "refresh_token", "server_url"):
             merged[required] = merged[required] or ""
         for name in self._ENCRYPTED_FIELDS:
@@ -212,8 +219,8 @@ class AgentDatabase:
             conn.execute("""
                 INSERT INTO device_credentials (
                     id, device_id, child_id, access_token, refresh_token,
-                    server_url, offline_pin_hash, policy_hmac_secret, updated_at_utc
-                ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)
+                    server_url, offline_pin_hash, policy_hmac_secret, pinned_cert_fingerprint, updated_at_utc
+                ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     device_id = excluded.device_id,
                     child_id = excluded.child_id,
@@ -222,6 +229,7 @@ class AgentDatabase:
                     server_url = excluded.server_url,
                     offline_pin_hash = excluded.offline_pin_hash,
                     policy_hmac_secret = excluded.policy_hmac_secret,
+                    pinned_cert_fingerprint = excluded.pinned_cert_fingerprint,
                     updated_at_utc = excluded.updated_at_utc;
             """, (*(merged[k] for k in self._CREDENTIAL_FIELDS), now))
 

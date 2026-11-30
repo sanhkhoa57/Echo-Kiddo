@@ -471,6 +471,55 @@ def test_cli_enroll_with_mocked_http(tmp_path, capsys):
     assert "ACCESS-SECRET" not in out and "REFRESH-SECRET" not in out and secret not in out
 
 
+def test_installer_pairs_over_lab_tls_and_remembers_server_pin(tmp_path, monkeypatch):
+    import asyncio
+    import ssl
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from scripts import setup_lab
+
+    monkeypatch.setattr(setup_lab, "CERTS_DIR", tmp_path / "certs")
+    monkeypatch.setattr(setup_lab, "get_lan_ip", lambda: "127.0.0.1")
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    crt, key, fingerprint = setup_lab.generate_self_signed_cert()
+    posted = []
+
+    class EnrollHandler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            posted.append((self.path, json.loads(body)))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps(dict(device_id="dev", child_id="child",
+                                             access_token="access", refresh_token="refresh")).encode())
+
+    with HTTPServer(("127.0.0.1", 0), EnrollHandler) as server:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(crt, key)
+        server.socket = ctx.wrap_socket(server.socket, server_side=True)
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            url = f"https://127.0.0.1:{server.server_port}"
+            db_path = tmp_path / "agent.db"
+            with pytest.raises(RuntimeError, match="không khớp"):
+                win_service.pair_device("ABCD2345", url, db_path, pinned_cert_fingerprint="0" * 64)
+            assert not posted
+            win_service.pair_device("ABCD2345", url, db_path, pinned_cert_fingerprint=fingerprint)
+            assert len(posted) == 1
+            assert posted[0][0] == "/api/v1/enroll"
+            assert posted[0][1]["pairing_code"] == "ABCD2345"
+            db = AgentDatabase(db_path)
+            restarted = AgentServerClient(url, db=db)
+            assert restarted.pinned_cert_fingerprint == fingerprint
+            assert asyncio.run(restarted.enforce_certificate_pin())
+            db.save_device_credentials(server_url="https://other.example")
+            assert not db.get_device_credentials()["pinned_cert_fingerprint"]
+        finally:
+            server.shutdown()
+            worker.join()
+
+
 def test_cli_enroll_failure_and_argument_parsing(tmp_path, monkeypatch):
     def reject(request: httpx.Request) -> httpx.Response:
         return httpx.Response(400, json={"detail": "expired"})

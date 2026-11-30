@@ -83,9 +83,12 @@ def is_workstation_locked() -> Optional[bool]:
                 ctypes.byref(pbuf), ctypes.byref(bytes_ret),
             ) and pbuf.value:
                 try:
-                    if bytes_ret.value >= 16:
-                        raw = ctypes.string_at(pbuf.value, 16)
-                        level, _sid, _state, session_flags = struct.unpack_from("<IIii", raw, 0)
+                    # WTSINFOEX.Data is 8-byte aligned (it contains LARGE_INTEGER).
+                    # The DWORD Level is followed by four bytes of padding.
+                    header = struct.Struct("<I4xIii")
+                    if bytes_ret.value >= header.size:
+                        raw = ctypes.string_at(pbuf.value, header.size)
+                        level, _sid, _state, session_flags = header.unpack(raw)
                         # On Windows 8/10/11: 0 = WTS_SESSIONSTATE_LOCK, 1 = WTS_SESSIONSTATE_UNLOCK
                         if level == 1 and session_flags in (0, 1):
                             return session_flags == 0

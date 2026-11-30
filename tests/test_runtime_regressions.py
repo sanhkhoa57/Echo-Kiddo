@@ -132,10 +132,26 @@ def test_tray_icon_active_falls_back_when_png_missing(monkeypatch):
     assert img.mode == "RGBA"
 
 
-def test_is_workstation_locked_does_not_false_positive_on_active_desktop():
-    if sys.platform == "win32":
-        # On an active unlocked Windows desktop, this must NOT falsely report True
-        assert tray_app.is_workstation_locked() is False
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows WTS API")
+@pytest.mark.parametrize("session_flags,locked", [(1, False), (0, True)])
+def test_workstation_lock_uses_session_flags_on_active_desktop(monkeypatch, session_flags, locked):
+    import ctypes
+    import struct
+    from ctypes import wintypes
+
+    # WTSActive (connection state 0) is possible on both sides of Win+L.
+    buffer = ctypes.create_string_buffer(struct.pack("<I4xIii", 1, 2, 0, session_flags))
+
+    def query(server, session, info_class, out_buffer, out_size):
+        ctypes.cast(out_buffer, ctypes.POINTER(ctypes.c_void_p))[0] = ctypes.addressof(buffer)
+        ctypes.cast(out_size, ctypes.POINTER(wintypes.DWORD))[0] = ctypes.sizeof(buffer)
+        return True
+
+    api = MagicMock()
+    api.WTSQuerySessionInformationW.side_effect = query
+    monkeypatch.setattr(ctypes, "WinDLL", lambda *args, **kwargs: api)
+    assert tray_app.is_workstation_locked() is locked
+    api.WTSFreeMemory.assert_called_once()
 
 
 def test_session_launcher_spawns_directly_when_already_in_interactive_session(monkeypatch):
@@ -206,6 +222,46 @@ async def test_lock_now_overrides_parent_pause_and_unlock_lifts_schedule_and_quo
     assert mgr.evaluate_lock_status(client.active_policy)[:2] == (True, "DAILY_LIMIT_REACHED")
     await client._execute_command({"command_id": "c3", "command": "UNLOCK", "params": {}})
     assert mgr.evaluate_lock_status(client.active_policy)[0] is False
+
+
+@pytest.mark.asyncio
+async def test_public_https_agent_receives_and_acknowledges_lock(tmp_path, monkeypatch):
+    import ssl
+    import websockets
+    from scripts import setup_lab
+    from server.services.policy_service import POLICY_SECRET
+
+    monkeypatch.setattr(setup_lab, "CERTS_DIR", tmp_path / "certs")
+    monkeypatch.setattr(setup_lab, "get_lan_ip", lambda: "127.0.0.1")
+    crt, key, _ = setup_lab.generate_self_signed_cert()
+    # Trust the test endpoint like a public tunnel, through the default TLS context.
+    monkeypatch.setenv("SSL_CERT_FILE", str(crt))
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.delenv("OGK_CA_CERT", raising=False)
+    monkeypatch.delenv("OGK_PINNED_CERT_FINGERPRINT", raising=False)
+    monkeypatch.delenv("OGK_INSECURE_TLS", raising=False)
+    monkeypatch.setattr(AgentServerClient, "_ca_bundle", lambda self: None)
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain(crt, key)
+    envelope = await CommandHub().send_command("test-device", "LOCK_NOW")
+    acknowledgments = []
+    lock = MagicMock()
+
+    async def server(ws):
+        await ws.send(json.dumps(envelope))
+        acknowledgments.append(json.loads(await ws.recv()))
+        client._running = False
+
+    async with websockets.serve(server, "127.0.0.1", 0, ssl=tls) as listener:
+        port = listener.sockets[0].getsockname()[1]
+        client = AgentServerClient(f"https://127.0.0.1:{port}", device_id="test-device",
+                                   access_token="test-token", device_secret=POLICY_SECRET,
+                                   on_lock_now_callback=lock)
+        client._running = True
+        await asyncio.wait_for(client.run_websocket_loop(), timeout=10)
+    lock.assert_called_once_with()
+    assert acknowledgments[0]["command_id"] == envelope["command_id"]
+    assert acknowledgments[0]["status"] == "EXECUTED"
 
 
 @pytest.mark.asyncio

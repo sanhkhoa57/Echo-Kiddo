@@ -150,7 +150,7 @@ def run_installer_gui() -> int:
 
     root = tk.Tk()
     root.title(f"Cài đặt {APP_NAME}")
-    root.geometry("480x360")
+    root.geometry("500x450")
     root.resizable(False, False)
 
     frame = ttk.Frame(root, padding=20)
@@ -166,6 +166,11 @@ def run_installer_gui() -> int:
     ttk.Label(frame, text="Địa chỉ Server (URL Cloudflare Tunnel hoặc LAN):", font=("Segoe UI", 9, "bold")).pack(anchor="w")
     server_var = tk.StringVar(value=os.getenv("OGK_SERVER_URL", DEFAULT_SERVER_URL))
     ttk.Entry(frame, textvariable=server_var, width=56).pack(fill="x", pady=(4, 12))
+    ttk.Label(frame, text="127.0.0.1 chỉ dùng khi server chạy ngay trên máy này.").pack(anchor="w")
+
+    ttk.Label(frame, text="SHA-256 khi ghép đôi với server lab (certs/pinned_cert.sha256):").pack(anchor="w")
+    pin_var = tk.StringVar()
+    ttk.Entry(frame, textvariable=pin_var).pack(fill="x", pady=(4, 12))
 
     ttk.Label(frame, text="Mã ghép đôi 8 ký tự (lấy từ Dashboard -> Thiết bị, có thể để trống):", font=("Segoe UI", 9, "bold")).pack(anchor="w")
     code_var = tk.StringVar()
@@ -190,6 +195,10 @@ def run_installer_gui() -> int:
     def do_install() -> None:
         server_url = server_var.get().strip().rstrip("/")
         pairing_code = code_var.get().strip().upper()
+        pin = pin_var.get().strip()
+        if pin and not pairing_code:
+            messagebox.showwarning(APP_NAME, "Nhập mã ghép đôi để lưu dấu vân tay của server.")
+            return
         if not server_url.startswith(("http://", "https://")):
             messagebox.showwarning(APP_NAME, "URL Server phải bắt đầu bằng http:// hoặc https://")
             return
@@ -199,6 +208,11 @@ def run_installer_gui() -> int:
 
         def _worker() -> None:
             try:
+                if pairing_code:
+                    root.after(0, lambda: status_var.set("Đang ghép đôi thiết bị với Server..."))
+                    from agent.service.win_service import pair_device
+                    pair_device(code=pairing_code, server_url=server_url, pinned_cert_fingerprint=pin)
+
                 _stop_running_processes()
                 time.sleep(0.5)
                 os.makedirs(INSTALL_DIR, exist_ok=True)
@@ -209,13 +223,7 @@ def run_installer_gui() -> int:
                 else:
                     target_exe = os.path.abspath(__file__)
 
-                if pairing_code:
-                    root.after(0, lambda: status_var.set("Đang ghép đôi thiết bị với Server..."))
-                    from agent.service.win_service import run_enroll_cli
-                    rc = run_enroll_cli(code=pairing_code, server_url=server_url)
-                    if rc != 0:
-                        raise RuntimeError("Ghép đôi thất bại. Kiểm tra lại URL Server hoặc mã 8 ký tự (còn hạn 10 phút).")
-                else:
+                if not pairing_code:
                     # Persist updated server_url even when re-installing an already-paired device
                     from agent.core.agent_db import AgentDatabase
                     AgentDatabase().save_device_credentials(server_url=server_url)

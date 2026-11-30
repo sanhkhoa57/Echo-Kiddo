@@ -52,8 +52,16 @@ New-Item -ItemType Directory -Force -Path "$ProjectRoot\release" | Out-Null
     --hidden-import argon2 `
     "$ProjectRoot\agent\app_launcher.py"
 
+if ($LASTEXITCODE -ne 0) {
+    throw "PyInstaller failed (exit $LASTEXITCODE)."
+}
 if (Test-Path "$ProjectRoot\build_tmp") {
-    Remove-Item -Recurse -Force "$ProjectRoot\build_tmp"
+    $workDir = Get-Item -LiteralPath "$ProjectRoot\build_tmp"
+    if ($workDir.Parent.FullName -ne (Resolve-Path -LiteralPath $ProjectRoot).Path -or
+        ($workDir.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Unexpected build directory: $workDir"
+    }
+    Remove-Item -LiteralPath $workDir.FullName -Recurse -Force
 }
 
 Write-Host "Build completed: $ProjectRoot\release\EchoKiddoSetup.exe" -ForegroundColor Green

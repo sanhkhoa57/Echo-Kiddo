@@ -102,6 +102,8 @@ class AgentServerClient:
             logger.debug("Could not read device credentials: %s", e)
             creds = None
         if isinstance(creds, dict):
+            if self.server_url == creds.get("server_url"):
+                self.pinned_cert_fingerprint = self.pinned_cert_fingerprint or creds.get("pinned_cert_fingerprint")
             self.device_id = self.device_id or creds.get("device_id") or ""
             self.child_id = self.child_id or creds.get("child_id") or ""
             self.access_token = self.access_token or creds.get("access_token") or ""
@@ -110,7 +112,7 @@ class AgentServerClient:
         self._sync_identity()
         return bool(self.device_id and self.access_token)
 
-    def _persist_credentials(self, **extra: Any) -> None:
+    def _persist_credentials(self, *, required: bool = False, **extra: Any) -> None:
         """Saves the current pairing identity to agent.db."""
         if not self.db or not hasattr(self.db, "save_device_credentials"):
             return
@@ -124,6 +126,9 @@ class AgentServerClient:
                 **extra,
             )
         except Exception as e:
+            if required:
+                raise RuntimeError("Server đã ghép đôi nhưng máy này không lưu được thông tin thiết bị. "
+                                   "Kiểm tra quyền ghi agent.db rồi tạo mã mới để thử lại.") from e
             logger.error("Could not persist device credentials: %s", e)
 
     def verify_cert_fingerprint(self, cert_der: bytes) -> bool:
@@ -243,7 +248,13 @@ class AgentServerClient:
 
         resp = await client.post(url, json=payload)
         if resp.status_code != 200:
-            raise RuntimeError(f"Enrollment failed ({resp.status_code}): {resp.text}")
+            try:
+                body = resp.json()
+            except ValueError:
+                body = None
+            detail = body.get("detail") if isinstance(body, dict) else None
+            message = detail[:250] if isinstance(detail, str) else "Kiểm tra địa chỉ Server trên Dashboard."
+            raise RuntimeError(f"Server trả về HTTP {resp.status_code}. {message}")
 
         data = resp.json()
         self.device_id = data["device_id"]
@@ -255,6 +266,8 @@ class AgentServerClient:
 
         self._sync_identity()
         self._persist_credentials(
+            required=True,
+            pinned_cert_fingerprint=self.pinned_cert_fingerprint or "",
             offline_pin_hash=data.get("offline_pin_hash"),
             policy_hmac_secret=self.device_secret,
         )
@@ -550,7 +563,9 @@ class AgentServerClient:
                 ssl_context = None
                 if endpoint.startswith("wss://"):
                     pinned_der = await self.enforce_certificate_pin()
-                    ssl_context = self._build_ssl_context(pinned_der=pinned_der)
+                    # A public tunnel uses the library's normal verified TLS context.
+                    # Explicit ssl=None is rejected for wss:// by websockets.
+                    ssl_context = self._build_ssl_context(pinned_der=pinned_der) or True
                 async with websockets.connect(endpoint, additional_headers=headers, ssl=ssl_context) as ws:
                     self.ws_connected = True
                     retry_count = 0  # Reset backoff upon successful connection
