@@ -153,8 +153,11 @@ def test_service_health_payload_has_no_usage_data():
         is_unprotected_halt = False
 
     class _C:
-        device_id = "dev-1"
+        device_id = "device-0123456789"
+        server_url = "https://user:secret@lab.example.org:8000/api/v1?token=abc"
+        access_token = "tok-SECRET"
         last_heartbeat_ok = True
+        last_heartbeat_at = 1700000000.0
         ws_connected = False
 
     class _P:
@@ -162,8 +165,13 @@ def test_service_health_payload_has_no_usage_data():
 
     core_obj.session_launcher, core_obj.server_client, core_obj.dns_proxy = _L(), _C(), _P()
     health = core_obj._get_agent_health()
+    # Connection status only: the host name (no path, query or credentials) and the end of
+    # the device id, never tokens
     assert health == {"tray_registered": True, "unprotected_halt": False, "dns_proxy_running": True,
-                      "enrolled": True, "server_online": True, "ws_connected": False}
+                      "enrolled": True, "server_online": True, "ws_connected": False,
+                      "server_host": "lab.example.org", "device_short": "456789",
+                      "last_heartbeat_at": 1700000000.0}
+    assert "SECRET" not in repr(health) and "secret" not in repr(health)
 
 
 # ------------------------------------------------------------------ 5. fast heartbeat retry

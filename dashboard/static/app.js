@@ -595,6 +595,46 @@
     renderBudgets(); renderApps(); renderDomains(); repaintAll();
   });
 
+  /* ---------- Parent PIN ---------- */
+  // Saved on its own (not through the savebar): the PIN is never kept in the page's draft.
+  const pinForm = $("#pinForm");
+  if (pinForm) {
+    pinForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const pinInput = $("#pinNew");
+      const againInput = $("#pinConfirm");
+      const error = $("#pinError");
+      const pin = pinInput.value;
+      error.hidden = true;
+      [pinInput, againInput].forEach((i) => i.setAttribute("aria-invalid", "false"));
+      const fail = (message, field) => {
+        error.textContent = message;
+        error.hidden = false;
+        if (field) { field.setAttribute("aria-invalid", "true"); field.focus(); }
+      };
+      if (pin !== pin.trim()) return fail("Mã PIN không được có khoảng trắng ở đầu hoặc cuối.", pinInput);
+      if (pin.length < 4 || pin.length > 32) return fail("Mã PIN cần từ 4 đến 32 ký tự.", pinInput);
+      if (pin !== againInput.value) return fail("Hai lần nhập chưa khớp. Nhập lại mã PIN.", againInput);
+      try {
+        const result = await withBusy($("#pinSave"), () => api("PUT", "/api/v1/policy/" + CHILD, { offline_pin: pin }));
+        saved.version = result.version;
+        draft.version = result.version;
+        pinForm.reset();
+        const status = $("#pinStatus");
+        status.innerHTML = '<span class="dot"></span>Đã đặt';
+        status.classList.remove("badge-warn");
+        status.dataset.set = "true";
+        $("#pinSaveLabel").textContent = "Đổi mã PIN";
+        $("label[for=pinNew]").textContent = "Mã PIN mới";
+        toast("Đã lưu mã PIN. Máy của con nhận trong vòng 60 giây.");
+      } catch (err) {
+        fail(err.message, null);
+      } finally {
+        refreshSavebar();
+      }
+    });
+  }
+
   /* ---------- Urgent commands ---------- */
   // The server answers DISPATCHED whether or not a device is connected, so the wording says what is known.
   const COMMAND_NAME = {

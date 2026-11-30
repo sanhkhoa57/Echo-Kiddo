@@ -15,7 +15,7 @@ import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional, Dict, Any, Callable, List
+from typing import Optional, Dict, Any, Callable, List, Tuple
 import tkinter as tk
 from tkinter import messagebox
 from PIL import Image, ImageDraw
@@ -205,6 +205,18 @@ def _own_session_id() -> Optional[int]:
     return None
 
 
+def block_reason_vi(reason: str) -> str:
+    """The service sends technical English reasons; the child reads Vietnamese."""
+    text = reason or ""
+    if text.startswith("Screen time lock"):
+        return "Đang trong thời gian khóa máy (ngoài khung giờ cho phép hoặc đã hết thời gian hôm nay)."
+    if text.startswith("Application is on the blocklist"):
+        return "Ứng dụng nằm trong danh sách bố mẹ đã chặn."
+    if text.startswith("Category "):
+        return "Đã hết thời gian hôm nay cho nhóm ứng dụng này."
+    return text
+
+
 class TrayApplication:
     """Manages the Tray Icon, Background IPC sync, and Tkinter UI Dialogs."""
 
@@ -229,6 +241,7 @@ class TrayApplication:
         self.is_parent_paused: bool = False
         self.last_warning_shown: Optional[str] = None
         self.grace_window_open: bool = False
+        self._block_popup_gate = threading.Lock()
 
         # Eye rest tracking (20-20-20 rule)
         self.last_eye_break_time: float = time.time()
@@ -405,7 +418,8 @@ class TrayApplication:
             pin_win, pin_body = ui_theme.make_window(
                 "Xác thực phụ huynh", "Bố mẹ xác nhận", tone="ok", parent=parent, width=360,
             )
-            ui_theme.body_text(pin_body, "Nhập mã PIN hoặc mật khẩu phụ huynh", wraplength=300, pady=(0, 8))
+            ui_theme.body_text(pin_body, "Nhập mã PIN phụ huynh (bố mẹ đặt ở Dashboard, tab Thiết bị)",
+                               wraplength=300, pady=(0, 8))
             pin_entry = tk.Entry(
                 pin_body, show="*", font=ui_theme.ui_font(pin_win, 13), justify="center", width=18,
                 relief="flat", bg=ui_theme.GREEN_WASH, fg=ui_theme.INK, insertbackground=ui_theme.GREEN,
@@ -423,7 +437,10 @@ class TrayApplication:
                     pin_win.destroy()
                     on_authorized()
                 else:
-                    messagebox.showerror("Sai mã PIN", "Mã PIN phụ huynh không đúng!", parent=pin_win)
+                    messagebox.showerror(
+                        "Sai mã PIN",
+                        "Mã PIN không đúng, hoặc bố mẹ chưa đặt mã PIN trên Dashboard.",
+                        parent=pin_win)
 
             pin_entry.bind("<Return>", lambda e: _verify())
             row = tk.Frame(pin_body, bg=ui_theme.PAPER)
@@ -450,6 +467,52 @@ class TrayApplication:
             self.stop()
             return
         self.show_parent_pin_dialog(None, self.stop)
+
+    def get_connection_health(self) -> Optional[Dict[str, Any]]:
+        """Read-only GET_AGENT_HEALTH: the child can see that and to which server the PC is
+        connected, without administrator rights (transparency, no hidden state)."""
+        try:
+            resp = self._send(IpcEnvelope(msg_type="GET_AGENT_HEALTH"))
+        except Exception:
+            return None
+        payload = getattr(resp, "payload", None)
+        return dict(payload) if isinstance(payload, dict) else None
+
+    def show_connection_status(self) -> None:
+        """Tray menu 'Trạng thái kết nối'. Buttons lead to the Setup & connection window."""
+        from agent import install_core
+        if self.headless:
+            tone, headline, detail = install_core.describe_connection({}, self.get_connection_health())
+            logger.info("[HEADLESS CONNECTION STATUS] %s | %s", headline, detail)
+            return
+
+        def _popup():
+            # The pipe round trip runs here, never on the tray menu's thread
+            tone, headline, detail = install_core.describe_connection({}, self.get_connection_health())
+            win, body = ui_theme.make_window(
+                f"{APP_NAME} - Trạng thái kết nối", headline,
+                tone=tone if tone in ("ok", "danger") else "warn", width=460)
+            if detail:
+                ui_theme.body_text(body, detail, wraplength=400, size=9, color=ui_theme.INK_2, pady=(0, 10))
+            ui_theme.body_text(
+                body, "Bố mẹ ghép đôi lại hoặc gỡ cài đặt ở mục \"Cài đặt & kết nối (cần bố mẹ)\" "
+                "trong menu này, hoặc lối tắt \"Echo Kiddo - Cài đặt & Kết nối\" ngoài Desktop.",
+                wraplength=400, size=9, color=ui_theme.INK_3, pady=(0, 16))
+            row = tk.Frame(body, bg=ui_theme.PAPER)
+            row.pack(fill="x")
+            close = ui_theme.PillButton(row, "Đóng", win.destroy)
+            close.pack(side="right")
+
+            def _open():
+                win.destroy()
+                open_setup_window()
+
+            ui_theme.PillButton(row, "Cài đặt & kết nối", _open, style="quiet").pack(side="right", padx=(0, 8))
+            close.focus_set()
+            ui_theme.center(win)
+            win.mainloop()
+
+        threading.Thread(target=_popup, daemon=True).start()
 
     def show_warning_dialog(self, title: str, message: str) -> None:
         """Displays friendly non-intrusive warning dialog."""
@@ -637,6 +700,10 @@ class TrayApplication:
         if self.headless:
             logger.info("[HEADLESS BLOCK NOTIFICATION] Blocked %s: %s", subject, reason)
             return
+        # Only one notice window at a time: never a pile of identical dialogs
+        if not self._block_popup_gate.acquire(blocking=False):
+            return
+        shown_reason = block_reason_vi(reason)
 
         def _popup():
             win, body = ui_theme.make_window(
@@ -647,7 +714,7 @@ class TrayApplication:
                 body, f"'{subject}' chưa phù hợp với khung giờ hoặc lứa tuổi của em.",
                 wraplength=400, bold=True, pady=(0, 10),
             )
-            ui_theme.callout(body, f"Lý do: {reason}", tone="danger", wraplength=400).pack(fill="x", pady=(0, 18))
+            ui_theme.callout(body, f"Lý do: {shown_reason}", tone="danger", wraplength=400).pack(fill="x", pady=(0, 18))
             row = tk.Frame(body, bg=ui_theme.PAPER)
             row.pack(fill="x")
             btn = ui_theme.PillButton(row, "Em đã hiểu", win.destroy)
@@ -656,7 +723,13 @@ class TrayApplication:
             ui_theme.center(win)
             win.mainloop()
 
-        threading.Thread(target=_popup, daemon=True).start()
+        def _guarded() -> None:
+            try:
+                _popup()
+            finally:
+                self._block_popup_gate.release()
+
+        threading.Thread(target=_guarded, daemon=True).start()
 
     def show_eye_break_reminder(self) -> None:
         """Displays 20-20-20 eye rest reminder card (FR-F3-07)."""
@@ -780,6 +853,31 @@ def watch_quit_event(on_quit: Callable[[], None]) -> bool:
     return True
 
 
+def setup_window_command() -> Tuple[str, str, str]:
+    """(program, parameters, working dir) that open the Setup & connection window: the
+    installed EchoKiddo.exe `setup`, or app_launcher.py in a development checkout."""
+    if getattr(sys, "frozen", False):
+        exe = os.path.abspath(sys.executable)
+        return exe, "setup", os.path.dirname(exe)
+    launcher = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "app_launcher.py")
+    return sys.executable, f'"{launcher}" setup', os.path.dirname(os.path.dirname(launcher))
+
+
+def open_setup_window() -> bool:
+    """Tray menu 'Cài đặt & kết nối (cần bố mẹ)'. Runs elevated through UAC: on a Standard
+    User account Windows asks for the parent's administrator password; the window itself
+    asks the parent PIN again before pairing elsewhere or uninstalling."""
+    if sys.platform != "win32" or os.getenv("OGK_TESTING") == "1":
+        return False
+    import ctypes
+    program, params, cwd = setup_window_command()
+    rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", program, params, cwd, 1)
+    if int(rc) <= 32:
+        logger.info("Setup window not opened (UAC cancelled or failed, code %s)", rc)
+        return False
+    return True
+
+
 def main() -> int:
     if not acquire_single_instance():
         logger.info("Tray UI is already running in this session; exiting.")
@@ -798,6 +896,8 @@ def main() -> int:
             pystray.MenuItem("Xin thêm giờ", lambda: app.request_more_time(15)),
             pystray.MenuItem("Nghỉ mắt 20-20-20", lambda: app.show_eye_break_reminder()),
             pystray.Menu.SEPARATOR,
+            pystray.MenuItem("Trạng thái kết nối", lambda: app.show_connection_status()),
+            pystray.MenuItem("Cài đặt & kết nối (cần bố mẹ)", lambda: open_setup_window()),
             pystray.MenuItem("Thoát (cần bố mẹ)", lambda: app.request_exit()),
         )
         icon = pystray.Icon("OGK-Tray", icon_img, APP_NAME, menu)

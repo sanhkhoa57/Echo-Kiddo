@@ -63,6 +63,16 @@ def _login_form(client, email="dashboard_parent@test.com", password="ParentPass1
     return {"email": email, "password": password, "csrf_token": token}
 
 
+def test_dashboard_offers_parent_pin_setting(web_test_client):
+    client = web_test_client
+    client.cookies.clear()
+    assert client.post("/login", data=_login_form(client), follow_redirects=False).status_code == 302
+    page = client.get("/dashboard?child_id=chd_dash_01").text
+    assert "Mã PIN phụ huynh" in page and 'id="pinForm"' in page
+    assert 'data-set="false"' in page and "Đặt mã PIN" in page
+    client.cookies.clear()
+
+
 def test_login_page_renders(web_test_client):
     resp = web_test_client.get("/login")
     assert resp.status_code == 200

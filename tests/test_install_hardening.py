@@ -93,14 +93,24 @@ def test_cleanup_still_succeeds_without_any_snapshot(tmp_path):
     assert not db_path.parent.exists()
 
 
-def _record_cleanup(monkeypatch, rollback_ok: bool):
+class _FakeTk:
+    def withdraw(self): pass
+    def destroy(self): pass
+    def iconphoto(self, *a): pass
+
+
+def _record_cleanup(monkeypatch, rollback_ok: bool, authorized: bool = True):
     from agent import app_launcher
     from agent.cleanup import ogk_cleanup
     calls = []
     monkeypatch.setattr(app_launcher, "is_admin", lambda: True)
+    monkeypatch.setattr(app_launcher.tk, "Tk", _FakeTk)
+    monkeypatch.setattr(app_launcher, "_apply_icon", lambda win: None)
+    monkeypatch.setattr(app_launcher, "authorize_uninstall",
+                        lambda parent: calls.append("authorize") or authorized)
     monkeypatch.setattr(core, "recorded_install_dir", lambda: r"C:\Program Files\EchoKiddo")
-    for name in ("remove_scheduled_task", "stop_running_processes", "remove_shortcuts",
-                 "remove_install_record", "remove_install_dir"):
+    for name in ("record_uninstall", "remove_scheduled_task", "stop_running_processes",
+                 "remove_shortcuts", "remove_install_record", "remove_install_dir"):
         monkeypatch.setattr(core, name, lambda *a, _n=name: calls.append(_n))
     monkeypatch.setattr(ogk_cleanup, "perform_clean_rollback",
                         lambda **k: calls.append("rollback") or rollback_ok)
@@ -111,8 +121,15 @@ def _record_cleanup(monkeypatch, rollback_ok: bool):
 def test_uninstall_deletes_the_task_before_stopping_the_agent(monkeypatch):
     code, calls = _record_cleanup(monkeypatch, rollback_ok=True)
     assert code == 0
-    assert calls[:3] == ["remove_scheduled_task", "stop_running_processes", "rollback"]
+    assert calls[:5] == ["authorize", "record_uninstall", "remove_scheduled_task",
+                         "stop_running_processes", "rollback"]
     assert "remove_install_dir" in calls
+
+
+def test_uninstall_without_the_parent_pin_changes_nothing(monkeypatch):
+    code, calls = _record_cleanup(monkeypatch, rollback_ok=True, authorized=False)
+    assert code == 1
+    assert calls == ["authorize"]
 
 
 def test_failed_rollback_keeps_the_uninstall_tools(monkeypatch):

@@ -40,6 +40,58 @@ def spared_by_name(proc_name: str, exe_path: str) -> bool:
     return True
 
 
+LOCK_BLOCK_REASON = "Screen time lock active (outside allowed schedule or daily quota reached)"
+
+# Folders under %SystemRoot% that a standard account can write to: never spared by path.
+# Paths are compared with "/" separators.
+_WRITABLE_WINDOWS_SUBDIRS = (
+    "temp", "tasks", "tracing", "debug/wia", "registration/crmlog",
+    "system32/tasks", "syswow64/tasks", "system32/spool/drivers/color",
+)
+
+
+def _norm(path: str) -> str:
+    return path.replace("\\", "/").lower()
+
+
+def is_windows_component(exe_path: str) -> bool:
+    """True for programs that belong to Windows itself (or to the VM guest tools). A lock
+    must not terminate them: Windows starts them again at once, so every scan killed them
+    again and raised another notice, and killing e.g. Defender helpers harms the PC.
+    Judged by folder, never by name, and only folders a standard account cannot write to,
+    so a game renamed to look like a system file is still closed."""
+    if not exe_path:
+        return False
+    path = _norm(exe_path)
+    if "/../" in path:
+        return False
+
+    def env(name: str, default: str) -> str:
+        return _norm(os.environ.get(name) or default).rstrip("/")
+
+    windows = env("SystemRoot", "C:/Windows")
+    if path.startswith(windows + "/"):
+        rest = path[len(windows) + 1:]
+        return not any(rest.startswith(sub + "/") for sub in _WRITABLE_WINDOWS_SUBDIRS)
+
+    roots = [env("ProgramData", "C:/ProgramData") + "/microsoft/windows defender"]
+    program_dirs = {env("ProgramFiles", "C:/Program Files"),
+                    env("ProgramW6432", "C:/Program Files"),
+                    env("ProgramFiles(x86)", "C:/Program Files (x86)")}
+    for base in program_dirs:
+        roots += [base + "/" + tail for tail in (
+            "windows defender", "windows defender advanced threat protection",
+            "common files/microsoft shared", "microsoft/edgewebview",
+            "vmware/vmware tools", "common files/vmware",
+            "oracle/virtualbox guest additions")]
+    if any(path.startswith(root + "/") for root in roots):
+        return True
+    # Windows' own Store packages (widgets, security UI). Games from the Store are not these.
+    return any(path.startswith(base + "/windowsapps/" + prefix)
+               for base in program_dirs
+               for prefix in ("microsoftwindows.", "microsoft.windows.", "microsoft.sechealthui"))
+
+
 def get_process_session_id(pid: int) -> Optional[int]:
     """Windows session of a process (0 = services, >=1 = interactive user), or None."""
     try:
@@ -261,11 +313,11 @@ class AppController:
 
                 # Check global lock: only the child's own programs in the interactive session,
                 # never services running in session 0.
-                if not is_blocked and is_locked:
+                if not is_blocked and is_locked and not is_windows_component(exe_path):
                     session_id = get_process_session_id(proc.info['pid'])
                     if session_id is not None and session_id != 0:
                         is_blocked = True
-                        reason = "Screen time lock active (outside allowed schedule or daily quota reached)"
+                        reason = LOCK_BLOCK_REASON
 
                 if matched_rule and not is_blocked:
                     running_categories.add(category)

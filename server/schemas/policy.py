@@ -35,6 +35,13 @@ class DomainRule(BaseModel):
     action: RuleAction = RuleAction.ALLOW
 
 
+def _check_offline_pin(v: str | None) -> str | None:
+    """The tray strips what is typed, so a PIN with outer spaces could never be entered."""
+    if v is not None and v != v.strip():
+        raise ValueError("The parent PIN must not start or end with a space.")
+    return v
+
+
 class PolicyCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -49,6 +56,11 @@ class PolicyCreate(BaseModel):
     app_rules: list[AppRule] = Field(default_factory=list)
     domain_rules: list[DomainRule] = Field(default_factory=list)
     offline_pin: str | None = Field(default=None, min_length=4, max_length=32)
+
+    @field_validator("offline_pin")
+    @classmethod
+    def validate_pin(cls, v: str | None) -> str | None:
+        return _check_offline_pin(v)
 
     @field_validator("schedule_matrix_7x48")
     @classmethod
@@ -70,6 +82,11 @@ class PolicyUpdate(BaseModel):
     app_rules: list[AppRule] | None = None
     domain_rules: list[DomainRule] | None = None
     offline_pin: str | None = Field(default=None, min_length=4, max_length=32)
+
+    @field_validator("offline_pin")
+    @classmethod
+    def validate_pin(cls, v: str | None) -> str | None:
+        return _check_offline_pin(v)
 
     @field_validator("schedule_matrix_7x48")
     @classmethod

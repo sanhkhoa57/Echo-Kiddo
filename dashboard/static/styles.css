@@ -647,6 +647,8 @@ tbody tr:last-child td { border-bottom: 0; }
 /* ---------- Rules ---------- */
 .rule-form { display: grid; grid-template-columns: minmax(8rem, 1.6fr) minmax(9.75rem, 1.2fr) auto auto; gap: 0.6rem; align-items: end; }
 .rule-form-wide { grid-column: 1 / -1; }
+.pin-form { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; gap: 0.6rem; align-items: end; }
+.pin-form-wide { grid-column: 1 / -1; }
 .rule-follow-up { margin-top: 0.9rem; }
 .rule-list { list-style: none; padding: 0; max-height: 26rem; overflow-y: auto; border: 1px solid var(--rule); border-radius: var(--radius); background: var(--paper); scrollbar-color: var(--rule-strong) transparent; scrollbar-width: thin; }
 .rule-item { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 0.75rem; align-items: center; padding: 0.5rem 0.75rem; border-top: 1px solid var(--rule); }
@@ -865,6 +867,8 @@ dialog[open]::backdrop { opacity: 1; transition-duration: 200ms; }
   .audit-label { display: block; color: var(--ink-3); font-size: 0.8125rem; font-weight: 500; }
 }
 @media (max-width: 560px) {
+  .pin-form { grid-template-columns: minmax(0, 1fr); }
+  .pin-form .btn { justify-self: start; }
   .budget-row { grid-template-columns: minmax(0, 1fr); }
   .budget-controls { justify-content: flex-start; }
 }

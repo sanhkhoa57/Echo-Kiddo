@@ -22,7 +22,11 @@ DEFAULT_INSTALL_DIR = os.path.join(os.environ.get("ProgramFiles", r"C:\Program F
 INSTALL_MARKER = ".echokiddo-install"   # written by the installer: proves a folder is ours
 TASK_NAME = "EchoKiddoAgent"
 UNINSTALL_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\EchoKiddo"
-SHORTCUT_NAMES = ("Echo Kiddo.lnk", "Gỡ Echo Kiddo.lnk")
+SHORTCUT_NAMES = ("Echo Kiddo.lnk", "Echo Kiddo - Cài đặt & Kết nối.lnk")
+# Shortcuts of older versions: removed on upgrade and on uninstall ("Gỡ Echo Kiddo" ran the
+# uninstaller straight away, and parents could not find the pairing window again)
+LEGACY_SHORTCUT_NAMES = ("Gỡ Echo Kiddo.lnk",)
+START_MENU_FOLDER = "Echo Kiddo"
 MAX_INSTALL_PATH_LEN = 150               # schtasks /TR is limited to 261 characters
 TRAY_QUIT_EVENT_NAME = "Local\\EchoKiddoTrayQuit"   # same name as agent/ui/tray_app.py
 
@@ -331,11 +335,13 @@ def record_install(dest: str, exe: str, version: str = "1.0") -> bool:
                 "Publisher": "OGK - Open Guardian for Kids",
                 "InstallLocation": dest,
                 "UninstallString": f'"{exe}" cleanup',
+                # "Modify" in Apps & features reopens the Setup & connection window
+                "ModifyPath": f'"{exe}" setup',
             }
             for name, value in values.items():
                 winreg.SetValueEx(key, name, 0, winreg.REG_SZ, value)
-            for name in ("NoModify", "NoRepair"):
-                winreg.SetValueEx(key, name, 0, winreg.REG_DWORD, 1)
+            winreg.SetValueEx(key, "NoModify", 0, winreg.REG_DWORD, 0)
+            winreg.SetValueEx(key, "NoRepair", 0, winreg.REG_DWORD, 1)
         return True
     except OSError as e:
         logger.error("Could not record the install in the registry: %s", e)
@@ -487,17 +493,45 @@ def _ps_single_quote(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
+def _start_menu_dir() -> Optional[str]:
+    """All users' Start Menu > Programs > Echo Kiddo."""
+    if sys.platform != "win32":
+        return None
+    import ctypes
+    buf = ctypes.create_unicode_buffer(260)
+    try:
+        if ctypes.windll.shell32.SHGetFolderPathW(None, 0x0017, None, 0, buf) == 0 and buf.value:
+            return os.path.join(buf.value, START_MENU_FOLDER)  # CSIDL_COMMON_PROGRAMS
+    except Exception:
+        pass
+    return None
+
+
+def shortcut_plan(exe: str, desktop: str, start_menu: Optional[str]) -> List[Tuple[str, str, str]]:
+    """(arguments, .lnk path, description) of every shortcut: the tray and the Setup &
+    connection window (pairing, connection status, uninstall), on the desktop and in Start."""
+    from branding import APP_NAME
+    items = []
+    for folder in [desktop] + ([start_menu] if start_menu else []):
+        items.append(("tray", os.path.join(folder, SHORTCUT_NAMES[0]), f"Mở {APP_NAME} ở khay hệ thống"))
+        items.append(("setup", os.path.join(folder, SHORTCUT_NAMES[1]),
+                      "Xem trạng thái kết nối, ghép đôi lại hoặc gỡ cài đặt"))
+    return items
+
+
 def create_shortcuts(exe: str) -> None:
-    """Desktop shortcuts to open the tray and to uninstall. In-process COM (instant);
-    PowerShell only as a fallback (each PowerShell start costs seconds on a VM)."""
+    """Desktop + Start Menu shortcuts to open the tray and the Setup & connection window.
+    In-process COM (instant); PowerShell only as a fallback (seconds on a VM)."""
     if not system_changes_allowed():
         return
-    from branding import APP_NAME
-    desktop = _desktop_dirs()[0]
-    items = [
-        ("tray", os.path.join(desktop, SHORTCUT_NAMES[0]), f"Mở {APP_NAME}"),
-        ("cleanup", os.path.join(desktop, SHORTCUT_NAMES[1]), "Khôi phục mạng & gỡ cài đặt"),
-    ]
+    start_menu = _start_menu_dir()
+    if start_menu:
+        try:
+            os.makedirs(start_menu, exist_ok=True)
+        except OSError:
+            start_menu = None
+    items = shortcut_plan(exe, _desktop_dirs()[0], start_menu)
+    _remove_links(LEGACY_SHORTCUT_NAMES)
     try:
         import pythoncom
         import win32com.client
@@ -529,17 +563,32 @@ def create_shortcuts(exe: str) -> None:
                    creationflags=_NO_WINDOW, check=False)
 
 
-def remove_shortcuts() -> None:
-    if not system_changes_allowed():
-        return
-    for desktop in _desktop_dirs():
-        for name in SHORTCUT_NAMES:
-            path = os.path.join(desktop, name)
+def _remove_links(names: Sequence[str]) -> None:
+    folders = list(_desktop_dirs())
+    start_menu = _start_menu_dir()
+    if start_menu:
+        folders.append(start_menu)
+    for folder in folders:
+        for name in names:
+            path = os.path.join(folder, name)
             if os.path.exists(path):
                 try:
                     os.remove(path)
                 except OSError:
                     pass
+
+
+def remove_shortcuts() -> None:
+    """Every shortcut this or an older version created (desktop and Start Menu)."""
+    if not system_changes_allowed():
+        return
+    _remove_links(SHORTCUT_NAMES + LEGACY_SHORTCUT_NAMES)
+    start_menu = _start_menu_dir()
+    if start_menu and os.path.isdir(start_menu):
+        try:
+            os.rmdir(start_menu)  # only when empty: never deletes anything else
+        except OSError:
+            pass
 
 
 # ------------------------------------------------------------------ running processes
@@ -569,6 +618,46 @@ def _is_tray_process(proc) -> bool:
         return False
 
 
+def _own_process_ids() -> set:
+    """This process and the launchers above it (the non-elevated copy that asked for UAC).
+    A tray is never one of them: the Setup window opened from the tray menu has the tray
+    as its parent, and an uninstall that spared it would leave its icon and files behind."""
+    import psutil
+    own = {os.getpid()}
+    try:
+        own.update(p.pid for p in psutil.Process().parents() if not _is_tray_process(p))
+    except psutil.Error:
+        pass
+    return own
+
+
+def _is_agent_process(proc) -> bool:
+    try:
+        return any(str(a).lower() == "agent" for a in proc.cmdline()[1:])
+    except Exception:
+        return False
+
+
+def stop_agent(timeout_sec: float = 5.0) -> bool:
+    """Stops only the agent: the tray keeps its icon and reconnects to the next agent by
+    itself. True once no old agent is left (start_agent() then reads a new pairing)."""
+    if sys.platform != "win32" or not system_changes_allowed():
+        return False
+    import psutil
+    end_scheduled_task()
+    own = _own_process_ids()
+    agents = [p for p in psutil.process_iter(["pid", "name"])
+              if p.info["pid"] not in own and (p.info["name"] or "").lower() == EXE_NAME.lower()
+              and _is_agent_process(p)]
+    for proc in agents:
+        try:
+            proc.kill()
+        except psutil.Error:
+            pass
+    _gone, alive = psutil.wait_procs(agents, timeout=timeout_sec)
+    return not alive
+
+
 def stop_running_processes(tray_grace_sec: float = 3.0) -> int:
     """Stops installed Echo Kiddo processes. Agents go first, so none of them relaunches
     the tray; the tray is then asked to close itself so its icon is removed properly
@@ -578,11 +667,7 @@ def stop_running_processes(tray_grace_sec: float = 3.0) -> int:
     import psutil
 
     end_scheduled_task()  # the LocalSystem agent is the task's own process
-    own = {os.getpid()}
-    try:
-        own.update(p.pid for p in psutil.Process().parents())
-    except psutil.Error:
-        pass
+    own = _own_process_ids()
     ours = []
     for proc in psutil.process_iter(["pid", "name"]):
         if proc.info["pid"] not in own and (proc.info["name"] or "").lower() == EXE_NAME.lower():
@@ -614,11 +699,7 @@ def agent_processes_alive() -> bool:
     if sys.platform != "win32" or not system_changes_allowed():
         return False
     import psutil
-    own = {os.getpid()}
-    try:
-        own.update(p.pid for p in psutil.Process().parents())
-    except psutil.Error:
-        pass
+    own = _own_process_ids()
     for proc in psutil.process_iter(["pid", "name"]):
         if proc.info["pid"] in own or (proc.info["name"] or "").lower() != EXE_NAME.lower():
             continue
@@ -663,6 +744,157 @@ def wait_for_agent(timeout_sec: float, on_update: Callable[[Dict], None],
                 return last
         time.sleep(0.5)
     return last
+
+
+# ------------------------------------------------------------------ parent PIN for uninstall
+def uninstall_pin_hash(db_path: Optional[str] = None) -> Optional[str]:
+    """Argon2id hash of the parent PIN this PC received from the server, or None when the
+    device is not paired or the parent has not set a PIN yet (F4: uninstalling needs the
+    parent's PIN, not only an administrator account)."""
+    from agent.core.agent_db import AgentDatabase, DEFAULT_AGENT_DB_PATH
+    from agent.core.pin_auth import load_offline_pin_hash
+    if db_path is None:
+        if os.getenv("OGK_TESTING") == "1":
+            return None  # the suite never reads the real machine's agent.db
+        db_path = str(DEFAULT_AGENT_DB_PATH)
+    if not os.path.exists(db_path):
+        return None
+    try:
+        db = AgentDatabase(db_path)
+        pin_hash = load_offline_pin_hash(db)
+        if not pin_hash:
+            cached = db.get_cached_policy() or {}
+            policy = cached.get("policy") if isinstance(cached, dict) else None
+            if isinstance(policy, dict):
+                pin_hash = policy.get("offline_pin_hash")
+        return pin_hash or None
+    except Exception as e:
+        logger.warning("Could not read the parent PIN hash: %s", e)
+        return None
+
+
+parent_pin_hash = uninstall_pin_hash  # the same PIN guards re-pairing (F4)
+
+
+def check_uninstall_pin(pin: str, pin_hash: Optional[str]) -> bool:
+    from agent.core.pin_auth import verify_pin_hash
+    return bool(pin and pin_hash) and verify_pin_hash(pin.strip(), pin_hash)
+
+
+# ------------------------------------------------------------------ pairing / connection status
+def _host_of(url: str) -> str:
+    from urllib.parse import urlsplit
+    try:
+        return urlsplit(url or "").hostname or ""
+    except ValueError:
+        return ""
+
+
+def saved_pairing(db_path: Optional[str] = None) -> Dict:
+    """What the Setup & connection window shows about this PC's pairing. Never tokens,
+    secrets or the PIN hash: only the server address and the end of the device id."""
+    info = {"paired": False, "revoked": False, "server_url": "", "server_host": "", "device_short": ""}
+    if db_path is None:
+        if os.getenv("OGK_TESTING") == "1":
+            return info  # the suite never reads the real machine's agent.db
+        from agent.core.agent_db import DEFAULT_AGENT_DB_PATH
+        db_path = str(DEFAULT_AGENT_DB_PATH)
+    if not os.path.exists(db_path):
+        return info
+    try:
+        from agent.core.agent_db import AgentDatabase
+        creds = AgentDatabase(db_path).get_device_credentials() or {}
+    except Exception as e:
+        logger.warning("Could not read the pairing: %s", e)
+        return info
+    device_id = str(creds.get("device_id") or "")
+    url = str(creds.get("server_url") or "")
+    info.update(paired=bool(device_id), revoked=bool(creds.get("revoked_at_utc")) and not device_id,
+                server_url=url, server_host=_host_of(url), device_short=device_id[-6:])
+    return info
+
+
+def pairing_change(saved: Dict, server_url: str, pairing_code: str) -> str:
+    """'none' (keep the pairing), 'pair' (new pairing code) or 'url_without_code' (a paired
+    PC pointed at another server without a new code: refused, the old tokens and policy
+    secret must never be sent to a different server)."""
+    if pairing_code:
+        return "pair"
+    if saved.get("paired") and server_url.rstrip("/") != str(saved.get("server_url") or "").rstrip("/"):
+        return "url_without_code"
+    return "none"
+
+
+def commit_pairing(client, db_path: Optional[str] = None) -> None:
+    """Writes the new identity again once the old agent is stopped: a token refresh the old
+    agent saved while the new pairing was being made cannot leave a mix of both."""
+    if not getattr(client, "device_id", ""):
+        return
+    from agent.core.agent_db import AgentDatabase, DEFAULT_AGENT_DB_PATH
+    db = AgentDatabase(db_path or DEFAULT_AGENT_DB_PATH)
+    db.save_device_credentials(
+        device_id=client.device_id, child_id=client.child_id, access_token=client.access_token,
+        refresh_token=client.refresh_token, server_url=client.server_url,
+        policy_hmac_secret=client.device_secret,
+        pinned_cert_fingerprint=client.pinned_cert_fingerprint or "")
+
+
+def query_agent_health(timeout: float = 0.8) -> Optional[Dict]:
+    """One read-only GET_AGENT_HEALTH round trip, or None when no agent answers."""
+    from agent.ipc.pipe_protocol import IpcClient, IpcEnvelope
+    try:
+        resp = IpcClient().send_request(IpcEnvelope(msg_type="GET_AGENT_HEALTH"), timeout=timeout)
+    except Exception:
+        return None
+    payload = getattr(resp, "payload", None)
+    return dict(payload) if isinstance(payload, dict) else None
+
+
+def describe_connection(saved: Dict, health: Optional[Dict], now: Optional[float] = None) -> Tuple[str, str, str]:
+    """(tone, headline, detail) in Vietnamese for the status card and the tray dialog.
+    tone: ok / warn / danger / idle. The text never relies on colour alone."""
+    health = health or {}
+    paired = bool(saved.get("paired") or health.get("enrolled"))
+    host = saved.get("server_host") or health.get("server_host") or ""
+    short = saved.get("device_short") or health.get("device_short") or ""
+    parts = []
+    if host:
+        parts.append(f"Máy chủ: {host}")
+    if short:
+        parts.append(f"Mã thiết bị: …{short}")
+    last = float(health.get("last_heartbeat_at") or 0)
+    if last:
+        ago = max(0, int((now or time.time()) - last))
+        parts.append("Đồng bộ lần cuối: " + ("vừa xong" if ago < 60 else f"{ago // 60} phút trước"))
+    detail = " · ".join(parts)
+    if not health:
+        if not paired:
+            return "idle", "Chưa ghép đôi, Echo Kiddo chưa chạy", detail or "Nhập mã ghép đôi lấy ở Dashboard → Thiết bị."
+        return "danger", "Echo Kiddo chưa chạy trên máy này", detail
+    if health.get("unprotected_halt"):
+        return "danger", "Tạm dừng bảo vệ: biểu tượng khay không hiện được", detail
+    if not paired:
+        if saved.get("revoked"):
+            return "idle", "Bố mẹ đã gỡ thiết bị này khỏi Dashboard", "Nhập mã ghép đôi mới để kết nối lại."
+        return "idle", "Chưa ghép đôi với Dashboard", "Nhập mã ghép đôi lấy ở Dashboard → Thiết bị."
+    if health.get("server_online"):
+        return "ok", "Đã kết nối với Dashboard", detail
+    return "warn", "Đang chạy nhưng chưa kết nối được máy chủ", detail or "Agent sẽ tự thử lại."
+
+
+def record_uninstall(db_path: Optional[str] = None) -> None:
+    """Tells the parent's server that Echo Kiddo is being removed. Called while the agent
+    (and its DNS proxy) still runs, so the server name still resolves."""
+    if not system_changes_allowed():
+        return
+    try:
+        from agent.core.agent_db import AgentDatabase, DEFAULT_AGENT_DB_PATH
+        from agent.cleanup.ogk_cleanup import record_uninstall_event
+        path = db_path or str(DEFAULT_AGENT_DB_PATH)
+        if os.path.exists(path):
+            record_uninstall_event(AgentDatabase(path))
+    except Exception as e:
+        logger.warning("Could not record the uninstall event: %s", e)
 
 
 # ------------------------------------------------------------------ install folder removal

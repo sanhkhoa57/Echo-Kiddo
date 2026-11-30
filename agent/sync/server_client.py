@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import socket
+import time
 from collections import deque
 from datetime import datetime, timezone
 from typing import Optional, Dict, Any, Callable
@@ -77,6 +78,7 @@ class AgentServerClient:
         self.ws_connected: bool = False
         # Last heartbeat reached the server (shown by the installer as "connected")
         self.last_heartbeat_ok: bool = False
+        self.last_heartbeat_at: float = 0.0  # wall clock of the last heartbeat that reached the server
         self._running: bool = False
         self._tasks: set = set()
         # Command ids already executed (pending commands are re-delivered by heartbeat)
@@ -704,6 +706,7 @@ class AgentServerClient:
             try:
                 await self.send_heartbeat()
                 self.last_heartbeat_ok = True
+                self.last_heartbeat_at = time.time()
                 failures = 0
             except Exception as e:
                 self.last_heartbeat_ok = False

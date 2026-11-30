@@ -163,6 +163,36 @@ async def test_enroll_policy_passes_agent_hmac_verification(server, agent_db):
 
 
 @pytest.mark.asyncio
+async def test_parent_pin_set_on_dashboard_reaches_agent_and_uninstaller(server, tmp_path):
+    """Dashboard 'Mã PIN phụ huynh' -> PUT offline_pin -> the agent stores only the hash ->
+    the tray exit and the uninstaller both accept that PIN and nothing else."""
+    from agent import install_core
+
+    client, SessionLocal = server
+    headers, child_id = make_parent_and_child(client, SessionLocal)
+    db_path = tmp_path / "agent.db"
+    agent = make_agent(db=AgentDatabase(db_path))
+    await agent.enroll(new_pairing_code(client, headers, child_id), FINGERPRINT)
+    assert install_core.uninstall_pin_hash(str(db_path)) is None   # no PIN yet
+
+    assert client.put(f"/api/v1/policy/{child_id}", headers=headers,
+                      json={"offline_pin": " 2468"}).status_code == 422  # outer space: untypeable
+    assert client.put(f"/api/v1/policy/{child_id}", headers=headers,
+                      json={"offline_pin": "123"}).status_code == 422   # too short
+    put = client.put(f"/api/v1/policy/{child_id}", headers=headers, json={"offline_pin": "2468"})
+    assert put.status_code == 200, put.text
+    assert "2468" not in put.text                                     # only the hash travels
+
+    assert await agent.fetch_and_apply_policy() is True
+    pin_hash = install_core.uninstall_pin_hash(str(db_path))
+    assert pin_hash and pin_hash.startswith("$argon2")
+    assert install_core.check_uninstall_pin("2468", pin_hash)
+    assert install_core.check_uninstall_pin("  2468 ", pin_hash)     # typed with stray spaces
+    assert not install_core.check_uninstall_pin("1111", pin_hash)
+    assert not install_core.check_uninstall_pin("", pin_hash)
+
+
+@pytest.mark.asyncio
 async def test_get_policy_then_put_then_get_still_verifies(server, agent_db):
     client, SessionLocal = server
     headers, child_id = make_parent_and_child(client, SessionLocal)

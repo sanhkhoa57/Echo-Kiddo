@@ -31,7 +31,7 @@ from branding import APP_NAME
 from agent.core.agent_db import AgentDatabase, DEFAULT_AGENT_DB_PATH
 from agent.core.event_buffer import EventBuffer
 from agent.core.screen_time import ScreenTimeManager, CLOCK_TAMPER_SUBJECT
-from agent.core.app_controller import AppController
+from agent.core.app_controller import AppController, LOCK_BLOCK_REASON
 from agent.core.pin_auth import verify_pin_hash, load_offline_pin_hash
 from agent.dns.domain_engine import DomainPolicyEngine
 from agent.dns.dns_proxy import DnsProxyServer
@@ -50,6 +50,8 @@ DEFAULT_ENROLL_SERVER_URL = "https://127.0.0.1:8000"
 QUOTA_WARNINGS = ("warn_10m", "warn_5m", "warn_1m")
 RECENT_BLOCKS_MAX = 20
 BLOCK_NOTIFY_COOLDOWN_SEC = 30.0      # same subject is announced at most once per window
+LOCK_NOTIFY_COOLDOWN_SEC = 300.0      # one notice per lock, not one per closed program
+LOCK_NOTICE_KEY = "__screen_time_lock__"
 TRAY_LIVENESS_TIMEOUT_SEC = 15.0      # tray polls every 2s; silence this long = tray gone
 PIN_MAX_FAILURES = 5
 PIN_LOCKOUT_SEC = 900                 # 15 minutes
@@ -163,13 +165,17 @@ class OGKServiceCore:
         if not subject:
             return
         now = time.monotonic()
+        # A lock closes many programs at once: one notice for the lock, not one per program
+        is_lock = reason == LOCK_BLOCK_REASON
+        key = LOCK_NOTICE_KEY if is_lock else subject
+        cooldown = LOCK_NOTIFY_COOLDOWN_SEC if is_lock else BLOCK_NOTIFY_COOLDOWN_SEC
         with self._state_lock:
-            last = self._last_block_notified.get(subject)
-            if last is not None and now - last < BLOCK_NOTIFY_COOLDOWN_SEC:
+            last = self._last_block_notified.get(key)
+            if last is not None and now - last < cooldown:
                 return
             if len(self._last_block_notified) > 256:
                 self._last_block_notified.clear()
-            self._last_block_notified[subject] = now
+            self._last_block_notified[key] = now
             self._recent_blocks.append({
                 "subject": subject,
                 "reason": reason or "",
@@ -234,9 +240,14 @@ class OGKServiceCore:
         }
 
     def _get_agent_health(self) -> dict:
-        """Start-up progress shown by the installer (no side effects, no usage data)."""
+        """Start-up progress and connection status shown by the installer and the tray's
+        "Trạng thái kết nối" (no side effects, no usage data, no tokens: only the server's
+        host name and the last 6 characters of the device id)."""
         client = self.server_client
         return {
+            "server_host": _host_of(getattr(client, "server_url", "")),
+            "device_short": (client.device_id or "")[-6:],
+            "last_heartbeat_at": float(getattr(client, "last_heartbeat_at", 0.0) or 0.0),
             "tray_registered": self.session_launcher.is_tray_registered,
             "unprotected_halt": self.session_launcher.is_unprotected_halt,
             "dns_proxy_running": bool(getattr(self.dns_proxy, "is_running", False)),
@@ -656,6 +667,15 @@ def compute_device_fingerprint() -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
+def _host_of(url: str) -> str:
+    """Host name only (no scheme, path, query or credentials) for status displays."""
+    from urllib.parse import urlsplit
+    try:
+        return urlsplit(url or "").hostname or ""
+    except ValueError:
+        return ""
+
+
 def _say(message: str) -> None:
     try:
         print(message)
@@ -711,7 +731,15 @@ def pair_device(
     return client
 
 
-def run_enroll_cli(code: str, server_url=None, db_path=None, http_client=None, device_name=None) -> int:
+def run_enroll_cli(code: str, server_url=None, db_path=None, http_client=None, device_name=None,
+                   parent_pin: Optional[str] = None) -> int:
+    # Re-pairing a PC the parent protected with a PIN would hand it to another account:
+    # the CLI needs the same PIN as the installer window (F4)
+    from agent import install_core
+    pin_hash = install_core.parent_pin_hash(str(db_path) if db_path else None)
+    if pin_hash and not install_core.check_uninstall_pin(parent_pin or "", pin_hash):
+        _say("Thiet bi nay da co ma PIN phu huynh: them --pin <PIN> de ghep doi lai.")
+        return 3
     try:
         client = pair_device(code, server_url, db_path, http_client, device_name)
     except ValueError as e:
@@ -739,6 +767,7 @@ def _build_enroll_parser() -> argparse.ArgumentParser:
     parser.add_argument("--server", default=None, help=f"Server URL (default: {DEFAULT_ENROLL_SERVER_URL})")
     parser.add_argument("--db", default=None, help="Path to agent.db (default: %%PROGRAMDATA%%\\OGK\\agent.db)")
     parser.add_argument("--name", default=None, help="Device name shown to the parent (default: hostname)")
+    parser.add_argument("--pin", default=None, help="Parent PIN, needed when this PC already has one")
     return parser
 
 
@@ -747,7 +776,8 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if args and args[0] == "enroll":
         ns = _build_enroll_parser().parse_args(args[1:])
-        return run_enroll_cli(code=ns.code, server_url=ns.server, db_path=ns.db, device_name=ns.name)
+        return run_enroll_cli(code=ns.code, server_url=ns.server, db_path=ns.db, device_name=ns.name,
+                              parent_pin=ns.pin)
 
     if args and args[0] == "run":
         # Standalone runner for testing or dev mode

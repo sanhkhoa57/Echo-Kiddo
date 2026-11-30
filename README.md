@@ -43,7 +43,7 @@ Tuân thủ nghiêm ngặt Mục 2 của `docs/technical-specification.md`:
 │   └── templates/               # Giao diện Phụ huynh, "Hôm nay em đã dùng gì", Audit Trail
 ├── demo/                        # Kịch bản Demo & Seeder dữ liệu mẫu (seed_demo.py)
 ├── docs/                        # Tài liệu đặc tả: Kiến trúc, Chức năng, Kỹ thuật, Privacy, Threat Model
-└── tests/                       # 199 automated test cases (Unit & E2E Integration)
+└── tests/                       # 237 automated test cases (Unit & E2E Integration)
 ```
 
 ---
@@ -104,7 +104,7 @@ Khi đổi model: `alembic -c server/alembic.ini revision --autogenerate -m "mô
 .\scripts\run_dev.ps1 server      # Khởi động Server qua HTTPS trên 0.0.0.0:8000
 .\scripts\run_dev.ps1 agent       # Khởi động Agent có Certificate Pinning
 .\scripts\run_dev.ps1 tray        # Khởi động Tray UI hiển thị trực quan
-.\scripts\run_dev.ps1 all         # Tự động setup + chạy toàn bộ 199 tests + benchmark M4
+.\scripts\run_dev.ps1 all         # Tự động setup + chạy toàn bộ 237 tests + benchmark M4
 
 # Cách 2: Sử dụng Python trực tiếp
 python scripts/setup_lab.py
@@ -142,10 +142,12 @@ python agent/ui/tray_app.py
 - Build 2 giai đoạn: ứng dụng được cài là bản **onedir** (`EchoKiddo.exe` + `_internal\`), nên agent và Khay khởi động khoảng 0,5 giây thay vì khoảng 2,8 giây giải nén mỗi lần như bản one-file. `EchoKiddoSetup.exe` là bản one-file có manifest `requireAdministrator`: Windows hỏi UAC một lần, trình cài không phải giải nén rồi tự khởi động lại.
 - Trình cài có ô **Thư mục cài đặt** và nút **Duyệt…** (mặc định `C:\Program Files\EchoKiddo`). Trình cài từ chối ổ mạng, gốc ổ đĩa, thư mục trong hồ sơ người dùng, Temp, ProgramData, liên kết symlink/junction và thư mục đang chứa tệp khác. Thư mục cài được đặt ACL chỉ cho SYSTEM và Administrators ghi, trước khi chép tệp.
 - Có thanh tiến trình và danh sách 7 bước: kiểm tra, ghép đôi, dừng bản cũ, sao chép, đăng ký tự khởi động, khởi chạy, kết nối Dashboard. Trình cài chỉ báo xong khi agent xác nhận biểu tượng Khay đã hiện và heartbeat đầu tiên tới được Dashboard (thông điệp IPC chỉ-đọc `GET_AGENT_HEALTH`).
-- Đường dẫn đã chọn được ghi vào mục **Apps & features** (minh bạch, không ẩn). Tác vụ `EchoKiddoAgent`, lối tắt trên Public Desktop và lệnh gỡ đều dùng đúng đường dẫn đó. Trình cài cũng từ chối thư mục mà thư mục cha cho tài khoản thường quyền xoá hoặc đổi tên (ví dụ `C:\msys64\EchoKiddo`), vì khi đó trẻ có thể tráo `EchoKiddo.exe`.
+- Đường dẫn đã chọn được ghi vào mục **Apps & features** (minh bạch, không ẩn). Tác vụ `EchoKiddoAgent`, lối tắt trên Public Desktop/Start Menu và lệnh gỡ đều dùng đúng đường dẫn đó. Trình cài cũng từ chối thư mục mà thư mục cha cho tài khoản thường quyền xoá hoặc đổi tên (ví dụ `C:\msys64\EchoKiddo`), vì khi đó trẻ có thể tráo `EchoKiddo.exe`.
 - Tác vụ `EchoKiddoAgent` chạy dưới **LocalSystem** (Session 0), kích hoạt khi khởi động máy và khi đăng nhập, như dịch vụ trong thiết kế. Nhờ vậy tài khoản Standard User riêng của trẻ cũng được bảo vệ, và agent mở Khay vào phiên đang dùng qua `WTSQueryUserToken`/`CreateProcessAsUser`. Tác vụ không bị dừng sau 72 giờ (mặc định của `schtasks`), tự chạy lại khi lỗi và chạy ở mức ưu tiên bình thường. Named pipe IPC có DACL riêng: người dùng tương tác được đọc và ghi, nhưng không được tạo instance giả của pipe.
-- Gỡ cài đặt xoá tác vụ trước rồi mới dừng agent, để agent không tự bật lại sau khi DNS đã được trả. Nếu khôi phục DNS hoặc trình duyệt thất bại, `agent.db` (bản snapshot gốc duy nhất), lối tắt gỡ và thư mục cài được giữ lại để chạy lại.
+- Gỡ cài đặt xoá tác vụ trước rồi mới dừng agent, để agent không tự bật lại sau khi DNS đã được trả. Nếu khôi phục DNS hoặc trình duyệt thất bại, `agent.db` (bản snapshot gốc duy nhất), lối tắt Cài đặt & Kết nối và thư mục cài được giữ lại để chạy lại.
+- **Mã PIN phụ huynh:** đặt ở Dashboard → tab **Thiết bị** → **Mã PIN phụ huynh** (4 đến 32 ký tự). Máy chủ và máy của con chỉ lưu bản băm Argon2id. Máy của con nhận mã trong vòng 60 giây. Mã này cần để thoát Khay ("Thoát (cần bố mẹ)"), để gỡ cài đặt (nút **Gỡ cài đặt** trong trình cài, cửa sổ **Cài đặt & Kết nối**, Apps & features), và để mở khóa tạm 15 phút khi mất mạng. Nhập sai 5 lần thì khóa 1 phút. Khi gỡ, sự kiện gỡ cài đặt được gửi lên Dashboard trước khi agent dừng. Máy chưa nhận PIN (chưa ghép đôi hoặc bố mẹ chưa đặt) chỉ hỏi xác nhận, để vẫn gỡ được.
 - Log của bản build: agent ghi vào `%ProgramData%\OGK\logs\agent.log` (chỉ SYSTEM và Administrators đọc được), Khay ghi vào `%LOCALAPPDATA%\EchoKiddo\tray.log`. Log chỉ có mức INFO: tên exe và trạng thái kết nối, không có tên miền trẻ truy cập.
+- **Mở lại cửa sổ Cài đặt & Kết nối sau khi cài:** (1) menu chuột phải biểu tượng Khay → **Cài đặt & kết nối (cần bố mẹ)** (Windows hỏi UAC); (2) lối tắt **Echo Kiddo - Cài đặt & Kết nối** ngoài Desktop và trong Start Menu → Echo Kiddo; (3) Apps & features → Echo Kiddo → **Modify** (lệnh `EchoKiddo.exe setup`). Cửa sổ có thẻ trạng thái làm mới mỗi 2,5 giây: đã kết nối / đang chạy nhưng offline / agent chưa chạy / chưa ghép đôi / bố mẹ đã gỡ thiết bị, kèm tên máy chủ, 6 ký tự cuối của mã thiết bị và lần đồng bộ gần nhất (không hiện token, khoá chính sách hay bản băm PIN). Nút **Lưu & kết nối lại** ghép đôi bằng mã mới mà không chép lại tệp: ghép trong lúc agent cũ còn chạy (cần DNS của nó), dừng agent cũ, ghi lại toàn bộ danh tính mới rồi khởi động agent. Ghép đôi lại máy đã ghép cần mã PIN phụ huynh (lệnh `enroll` cũng cần `--pin`); đổi sang server khác bắt buộc có mã ghép đôi mới, để token cũ không bao giờ bị gửi tới server lạ. Trẻ xem được trạng thái không cần quyền quản trị qua mục **Trạng thái kết nối** trên Khay. Hủy ghép đôi do bố mẹ làm trên Dashboard (gỡ thiết bị): agent nhận 403 và thả mọi giới hạn.
 - **Chỉ một biểu tượng Khay:** chỉ agent mới mở Khay; Khay giữ mutex `Local\EchoKiddoTray` và agent giữ mutex `Global\EchoKiddoAgent`. Khi cài lại hoặc gỡ, trình cài dừng agent trước, rồi báo Khay tự đóng qua sự kiện `Local\EchoKiddoTrayQuit` để icon được gỡ đúng cách, không còn icon "ma" bên cạnh icon mới.
 
 ### 4.4. Gỡ Cài Đặt & Khôi Phục Sạch 100% (Clean Rollback)
@@ -159,7 +161,7 @@ python agent/cleanup/ogk_cleanup.py --pin 1234
 
 ## 5. Chạy Kiểm Thử & Đo Lường Hiệu Năng (M4)
 
-### 5.1. Chạy Toàn Bộ Test Suite (199 Tests)
+### 5.1. Chạy Toàn Bộ Test Suite (237 Tests)
 ```powershell
 pytest -v
 ```

@@ -360,6 +360,22 @@
   </div>
 
   <div class="cols">
+    <div class="panel col-7 no-print">
+      <div class="panel-head">
+        <h2 class="section-title">Mã PIN phụ huynh</h2>{% call info("pin-info", "Giải thích mã PIN phụ huynh") %}Trên máy của con, mã này cần để thoát {{ app_name }} ở khay hệ thống, để gỡ cài đặt, và để bố mẹ mở khóa tạm 15 phút ngay tại máy khi mất mạng. Máy chủ và máy của con chỉ lưu bản băm Argon2id, không lưu mã gốc.{% endcall %}
+        <span class="badge {{ '' if policy.offline_pin_hash else 'badge-warn' }}" id="pinStatus" data-set="{{ 'true' if policy.offline_pin_hash else 'false' }}">{% if policy.offline_pin_hash %}<span class="dot"></span>Đã đặt{% else %}Chưa đặt{% endif %}</span>
+      </div>
+      <form id="pinForm" class="pin-form" novalidate>
+        <div class="field"><label for="pinNew">{{ 'Mã PIN mới' if policy.offline_pin_hash else 'Mã PIN' }}</label><input id="pinNew" class="input mono" type="password" autocomplete="new-password" minlength="4" maxlength="32" spellcheck="false"></div>
+        <div class="field"><label for="pinConfirm">Nhập lại mã PIN</label><input id="pinConfirm" class="input mono" type="password" autocomplete="new-password" minlength="4" maxlength="32" spellcheck="false"></div>
+        <button class="btn" id="pinSave">{{ icon('lock') }}<span id="pinSaveLabel">{{ 'Đổi mã PIN' if policy.offline_pin_hash else 'Đặt mã PIN' }}</span></button>
+        <p class="help pin-form-wide">Từ 4 đến 32 ký tự. Máy của con nhận mã mới trong vòng 60 giây. Đừng dùng lại mật khẩu đăng nhập.</p>
+        <p class="error-text pin-form-wide" id="pinError" role="alert" hidden></p>
+      </form>
+    </div>
+  </div>
+
+  <div class="cols">
     <div class="panel col-7">
       <div class="panel-head"><h2 class="section-title">Dữ liệu của con</h2><span class="muted">Tự xóa sau 90 ngày</span></div>
       <div class="row no-print section-inset">
