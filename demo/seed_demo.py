@@ -33,6 +33,7 @@ from server.models.child import Child
 from server.models.device import Device
 from server.models.policy import Policy
 from server.models.event import Event
+from server.schemas.event import format_utc_ts
 from server.models.audit_log import AuditLog
 from server.auth.security import get_password_hash
 from server.services.policy_service import sign_policy_payload
@@ -188,7 +189,7 @@ def seed_demo_data():
         # Check existing events count
         evt_count = db.query(Event).filter(Event.child_id == child.id).count()
         newest = db.query(Event.ts).filter(Event.child_id == child.id).order_by(Event.ts.desc()).first()
-        stale = newest is not None and newest[0] < (now - timedelta(hours=12)).isoformat()
+        stale = newest is not None and newest[0] < format_utc_ts(now - timedelta(hours=12))
         if stale:
             # Reports cover the last 7 days: refresh demo events seeded on an earlier day
             db.query(Event).filter(Event.child_id == child.id).delete()
@@ -206,7 +207,7 @@ def seed_demo_data():
                     dur = int(base_dur * day_factor[day_offset])
                     events_to_seed.append(Event(
                         idempotency_key=str(uuid.uuid4()),
-                        ts=(day_time - timedelta(minutes=dur // 60)).isoformat(),
+                        ts=format_utc_ts(day_time - timedelta(minutes=dur // 60)),
                         device_id=device.id,
                         child_id=child.id,
                         type="app_start",
@@ -219,7 +220,7 @@ def seed_demo_data():
                 for dom in domains_sample:
                     events_to_seed.append(Event(
                         idempotency_key=str(uuid.uuid4()),
-                        ts=day_time.isoformat(),
+                        ts=format_utc_ts(day_time),
                         device_id=device.id,
                         child_id=child.id,
                         type="domain_query",
@@ -231,7 +232,7 @@ def seed_demo_data():
                 # Blocked events
                 events_to_seed.append(Event(
                     idempotency_key=str(uuid.uuid4()),
-                    ts=day_time.isoformat(),
+                    ts=format_utc_ts(day_time),
                     device_id=device.id,
                     child_id=child.id,
                     type="blocked_domain",
@@ -241,7 +242,7 @@ def seed_demo_data():
                 ))
                 events_to_seed.append(Event(
                     idempotency_key=str(uuid.uuid4()),
-                    ts=day_time.isoformat(),
+                    ts=format_utc_ts(day_time),
                     device_id=device.id,
                     child_id=child.id,
                     type="blocked_app",
@@ -253,7 +254,7 @@ def seed_demo_data():
             # One pending "Xin thêm giờ" from the child, so the approve / deny flow can be demoed
             events_to_seed.append(Event(
                 idempotency_key=str(uuid.uuid4()),
-                ts=(now - timedelta(minutes=8)).isoformat(),
+                ts=format_utc_ts(now - timedelta(minutes=8)),
                 device_id=device.id,
                 child_id=child.id,
                 type="unlock_request",
