@@ -2,7 +2,10 @@
 from datetime import datetime, timezone, timedelta
 from typing import Annotated
 from fastapi import APIRouter, Depends, Request
-from sqlalchemy.dialects.sqlite import insert
+from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from server.models.database import get_db
@@ -21,6 +24,29 @@ from server.services.command_hub import command_hub
 router = APIRouter(tags=["Events & Privacy"])
 
 
+def _session_dialect_name(db: Session) -> str:
+    return db.get_bind().dialect.name
+
+
+def build_idempotent_event_insert(dialect_name: str, rows: list[dict]):
+    """Build a dialect-matched atomic ON CONFLICT DO NOTHING ... RETURNING insert."""
+    if dialect_name == "sqlite":
+        return (
+            sqlite_insert(Event.__table__)
+            .values(rows)
+            .on_conflict_do_nothing(index_elements=[Event.idempotency_key])
+            .returning(Event.idempotency_key)
+        )
+    if dialect_name == "postgresql":
+        return (
+            pg_insert(Event.__table__)
+            .values(rows)
+            .on_conflict_do_nothing(index_elements=[Event.idempotency_key])
+            .returning(Event.idempotency_key)
+        )
+    return None
+
+
 @router.post("/api/v1/events/batch", response_model=EventBatchResponse)
 def ingest_events_batch(
     payload: EventBatchRequest,
@@ -28,28 +54,52 @@ def ingest_events_batch(
     db: Annotated[Session, Depends(get_db)],
 ):
     """Batch event ingestion adhering strictly to 7-field schema with idempotent deduplication."""
-    # Use the authenticated device and child for every row.
-    rows = [
-        {
-            "idempotency_key": item.idempotency_key,
-            "ts": item.ts,
-            "device_id": current_device.id,
-            "child_id": current_device.child_id,
-            "type": item.type.value,
-            "subject": item.subject,
-            "duration_sec": item.duration_sec,
-            "policy_id": item.policy_id,
-        }
-        for item in payload.events
-    ]
-    # Let the primary key deduplicate atomically across overlapping uploads.
-    statement = insert(Event.__table__).on_conflict_do_nothing(index_elements=[Event.idempotency_key])
-    accepted_count = db.connection().execute(statement, rows).rowcount
-    db.commit()
+    unique_rows: list[dict] = []
+    seen_keys: set[str] = set()
+    for item in payload.events:
+        if item.idempotency_key in seen_keys:
+            continue
+        seen_keys.add(item.idempotency_key)
+        unique_rows.append(
+            {
+                "idempotency_key": item.idempotency_key,
+                "ts": item.ts,
+                "device_id": current_device.id,
+                "child_id": current_device.child_id,
+                "type": item.type.value,
+                "subject": item.subject,
+                "duration_sec": item.duration_sec,
+                "policy_id": item.policy_id,
+            }
+        )
+
+    statement = build_idempotent_event_insert(_session_dialect_name(db), unique_rows)
+    if statement is not None:
+        inserted_keys = db.connection().scalars(statement).all()
+        accepted_count = len(inserted_keys)
+        db.commit()
+    else:
+        existing_keys = set(
+            db.scalars(
+                select(Event.idempotency_key).where(Event.idempotency_key.in_(seen_keys))
+            ).all()
+        )
+        accepted_count = 0
+        for row in unique_rows:
+            if row["idempotency_key"] in existing_keys:
+                continue
+            try:
+                with db.begin_nested():
+                    db.add(Event(**row))
+                    db.flush()
+                accepted_count += 1
+            except IntegrityError:
+                pass
+        db.commit()
 
     return EventBatchResponse(
         accepted_count=accepted_count,
-        duplicate_count=len(rows) - accepted_count,
+        duplicate_count=len(payload.events) - accepted_count,
         acked_keys=[item.idempotency_key for item in payload.events],
     )
 

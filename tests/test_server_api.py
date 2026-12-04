@@ -475,6 +475,92 @@ def test_batch_events_rejects_invalid_ts_and_orders_normalized_offsets(test_app_
     ]
 
 
+def test_batch_events_supports_postgresql_and_generic_dialects(test_app_and_db, monkeypatch):
+    """Verify event batch ingestion builds valid PostgreSQL ON CONFLICT SQL and handles other dialects."""
+    from sqlalchemy.dialects import postgresql
+    from server.routers import events as events_router
+
+    # 1. PostgreSQL dialect must emit native ON CONFLICT (idempotency_key) DO NOTHING SQL
+    sample_rows = [
+        {
+            "idempotency_key": "pg_key_1",
+            "ts": "2026-11-10T16:00:00.000000Z",
+            "device_id": "dev_1",
+            "child_id": "child_1",
+            "type": "domain_query",
+            "subject": "wikipedia.org",
+            "duration_sec": 5,
+            "policy_id": "pol_1",
+        }
+    ]
+    pg_stmt = events_router.build_idempotent_event_insert("postgresql", sample_rows)
+    compiled_pg = str(pg_stmt.compile(dialect=postgresql.dialect()))
+    assert "ON CONFLICT (idempotency_key) DO NOTHING" in compiled_pg
+    assert "RETURNING" in compiled_pg
+
+    # 2. Generic dialect fallback (neither sqlite nor postgresql) still deduplicates end-to-end
+    client, SessionLocal = test_app_and_db
+    with SessionLocal() as db:
+        user = User(email="parent_dialect@example.com", password_hash="hash")
+        db.add(user)
+        db.commit()
+        child = Child(parent_id=user.id, display_name="Kid Dialect")
+        db.add(child)
+        db.commit()
+        device = Device(child_id=child.id, device_name="PC-Dialect", fingerprint_hash="d" * 64)
+        db.add(device)
+        db.commit()
+        device_id, child_id = device.id, child.id
+
+    from server.auth.security import create_jwt_token
+    from datetime import timedelta
+    device_token = create_jwt_token(
+        data={"sub": device_id, "child_id": child_id, "type": "device_access"},
+        expires_delta=timedelta(minutes=15),
+    )
+    headers = {"Authorization": f"Bearer {device_token}"}
+
+    monkeypatch.setattr(events_router, "_session_dialect_name", lambda _db: "generic_sql")
+
+    e1 = {
+        "idempotency_key": "gen_101",
+        "ts": "2026-11-10T16:00:00Z",
+        "device_id": device_id,
+        "child_id": child_id,
+        "type": "domain_query",
+        "subject": "wikipedia.org",
+        "duration_sec": 10,
+        "policy_id": "pol_1",
+    }
+    e2 = {
+        "idempotency_key": "gen_102",
+        "ts": "2026-11-10T16:01:00Z",
+        "device_id": device_id,
+        "child_id": child_id,
+        "type": "app_start",
+        "subject": "notepad.exe",
+        "duration_sec": 0,
+        "policy_id": "pol_1",
+    }
+    res_first = client.post("/api/v1/events/batch", json={"events": [e1, e2, e1]}, headers=headers)
+    assert res_first.status_code == 200
+    assert res_first.json() == {
+        "accepted_count": 2,
+        "duplicate_count": 1,
+        "acked_keys": ["gen_101", "gen_102", "gen_101"],
+    }
+
+    res_second = client.post("/api/v1/events/batch", json={"events": [e1, e2]}, headers=headers)
+    assert res_second.status_code == 200
+    assert res_second.json() == {
+        "accepted_count": 0,
+        "duplicate_count": 2,
+        "acked_keys": ["gen_101", "gen_102"],
+    }
+    with SessionLocal() as db:
+        assert db.query(Event).filter(Event.child_id == child_id).count() == 2
+
+
 def test_websocket_command_dispatch_and_ack(test_app_and_db):
     """Verify WebSocket realtime command dispatch and COMMAND_ACK handling."""
     client, SessionLocal = test_app_and_db
