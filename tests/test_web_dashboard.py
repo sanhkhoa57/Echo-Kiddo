@@ -1,6 +1,7 @@
 """Tests for Web Dashboard HTML routes and session flows."""
 import os
 import re
+from datetime import timedelta
 from io import BytesIO
 import pytest
 from fastapi.testclient import TestClient
@@ -18,6 +19,7 @@ from server.auth.security import (
     create_jwt_token,
     SESSION_COOKIE_EXPIRE_HOURS,
 )
+from server.routers.reports import local_tz
 from server.routers.web import SESSION_COOKIE_NAME, CSRF_COOKIE_NAME
 
 
@@ -61,6 +63,17 @@ def _login_form(client, email="dashboard_parent@test.com", password="ParentPass1
     client.get("/login")
     token = client.cookies.get(CSRF_COOKIE_NAME)
     return {"email": email, "password": password, "csrf_token": token}
+
+
+@pytest.mark.parametrize(("configured_offset", "expected_minutes"), [
+    ("-330", -330),
+    ("invalid", 420),
+    ("1440", 420),
+])
+def test_report_timezone_falls_back_for_invalid_offset(monkeypatch, configured_offset, expected_minutes):
+    monkeypatch.setenv("OGK_TZ_OFFSET_MIN", configured_offset)
+
+    assert local_tz().utcoffset(None) == timedelta(minutes=expected_minutes)
 
 
 def test_login_page_renders(web_test_client):

@@ -35,9 +35,9 @@ def local_tz() -> timezone:
     """Day boundaries follow the family's wall clock, not UTC (default UTC+7, Vietnam)."""
     try:
         offset_min = int(os.getenv("OGK_TZ_OFFSET_MIN", "420"))
-    except ValueError:
-        offset_min = 420
-    return timezone(timedelta(minutes=offset_min))
+        return timezone(timedelta(minutes=offset_min))
+    except (ValueError, OverflowError):
+        return timezone(timedelta(hours=7))
 
 
 def _parse_ts(ts: str) -> datetime | None:

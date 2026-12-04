@@ -1,8 +1,8 @@
 """Events and Privacy Purge Router (/api/v1/events and /api/v1/privacy)."""
 from datetime import datetime, timezone, timedelta
 from typing import Annotated
-from fastapi import APIRouter, Depends, Request, status
-from sqlalchemy import select
+from fastapi import APIRouter, Depends, Request
+from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import Session
 
 from server.models.database import get_db
@@ -28,43 +28,29 @@ def ingest_events_batch(
     db: Annotated[Session, Depends(get_db)],
 ):
     """Batch event ingestion adhering strictly to 7-field schema with idempotent deduplication."""
-    incoming_keys = [e.idempotency_key for e in payload.events]
-
-    # Find existing keys in DB to prevent duplicates
-    existing_keys_stmt = select(Event.idempotency_key).where(Event.idempotency_key.in_(incoming_keys))
-    existing_keys = set(db.scalars(existing_keys_stmt).all())
-
-    new_events = []
-    acked_keys = []
-    duplicate_count = 0
-
-    for item in payload.events:
-        acked_keys.append(item.idempotency_key)
-        if item.idempotency_key in existing_keys:
-            duplicate_count += 1
-            continue
-
-        # Force device_id and child_id to match authenticated device context (prevent spoofing)
-        event_model = Event(
-            idempotency_key=item.idempotency_key,
-            ts=item.ts,
-            device_id=current_device.id,
-            child_id=current_device.child_id,
-            type=item.type.value if hasattr(item.type, "value") else str(item.type),
-            subject=item.subject,
-            duration_sec=item.duration_sec,
-            policy_id=item.policy_id,
-        )
-        new_events.append(event_model)
-
-    if new_events:
-        db.add_all(new_events)
-        db.commit()
+    # Use the authenticated device and child for every row.
+    rows = [
+        {
+            "idempotency_key": item.idempotency_key,
+            "ts": item.ts,
+            "device_id": current_device.id,
+            "child_id": current_device.child_id,
+            "type": item.type.value,
+            "subject": item.subject,
+            "duration_sec": item.duration_sec,
+            "policy_id": item.policy_id,
+        }
+        for item in payload.events
+    ]
+    # Let the primary key deduplicate atomically across overlapping uploads.
+    statement = insert(Event.__table__).on_conflict_do_nothing(index_elements=[Event.idempotency_key])
+    accepted_count = db.connection().execute(statement, rows).rowcount
+    db.commit()
 
     return EventBatchResponse(
-        accepted_count=len(new_events),
-        duplicate_count=duplicate_count,
-        acked_keys=acked_keys,
+        accepted_count=accepted_count,
+        duplicate_count=len(rows) - accepted_count,
+        acked_keys=[item.idempotency_key for item in payload.events],
     )
 
 

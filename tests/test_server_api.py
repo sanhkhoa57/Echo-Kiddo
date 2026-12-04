@@ -331,7 +331,7 @@ def test_batch_events_idempotency_and_url_rejection(test_app_and_db):
     )
     headers = {"Authorization": f"Bearer {device_token}"}
 
-    # 1. Valid batch of 2 events
+    # 1. A single upload can include the same event more than once.
     batch_payload = {
         "events": [
             {
@@ -356,10 +356,17 @@ def test_batch_events_idempotency_and_url_rejection(test_app_and_db):
             }
         ]
     }
-    res_batch = client.post("/api/v1/events/batch", json=batch_payload, headers=headers)
+    event_one, event_two = batch_payload["events"]
+    combined_batch = {"events": [event_one, event_two, event_one]}
+    res_batch = client.post("/api/v1/events/batch", json=combined_batch, headers=headers)
     assert res_batch.status_code == 200
-    assert res_batch.json()["accepted_count"] == 2
-    assert res_batch.json()["duplicate_count"] == 0
+    assert res_batch.json() == {
+        "accepted_count": 2,
+        "duplicate_count": 1,
+        "acked_keys": ["idemp_101", "idemp_102", "idemp_101"],
+    }
+    with SessionLocal() as db:
+        assert db.query(Event).count() == 2
 
     # 2. Resending same batch -> must deduplicate (accepted: 0, duplicate: 2)
     res_resend = client.post("/api/v1/events/batch", json=batch_payload, headers=headers)
