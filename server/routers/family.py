@@ -21,6 +21,7 @@ from server.routers.reports import (
     pending_unlock_requests,
 )
 from server.schemas.child import ChildCreate, ChildResponse
+from server.schemas.event import format_utc_ts
 from server.services.command_hub import command_hub
 from server.services.policy_service import create_default_policy_for_child
 
@@ -144,7 +145,7 @@ async def approve_request(
 
     db.add(Event(
         idempotency_key=override_key_for(req.idempotency_key),
-        ts=datetime.now(timezone.utc).isoformat(),
+        ts=format_utc_ts(datetime.now(timezone.utc)),
         device_id=req.device_id,
         child_id=child.id,
         type="override_granted",

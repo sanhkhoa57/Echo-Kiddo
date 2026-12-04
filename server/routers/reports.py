@@ -19,6 +19,7 @@ from server.models.database import get_db
 from server.models.event import Event
 from server.models.policy import Policy
 from server.models.user import User
+from server.schemas.event import format_utc_ts
 
 router = APIRouter(prefix="/api/v1/reports", tags=["Reports"])
 
@@ -95,10 +96,12 @@ def override_key_for(request_key: str) -> str:
 
 def pending_unlock_requests(child_id: str, db: Session) -> list[dict]:
     """unlock_request events of the last 24h that have been neither approved nor denied."""
-    cutoff = (datetime.now(timezone.utc) - timedelta(hours=PENDING_REQUEST_WINDOW_HOURS)).isoformat()
+    cutoff_dt = datetime.now(timezone.utc) - timedelta(hours=PENDING_REQUEST_WINDOW_HOURS)
+    event_cutoff = format_utc_ts(cutoff_dt)
+    audit_cutoff = cutoff_dt.isoformat()
     requests = db.scalars(
         select(Event)
-        .where(Event.child_id == child_id, Event.type == "unlock_request", Event.ts >= cutoff)
+        .where(Event.child_id == child_id, Event.type == "unlock_request", Event.ts >= event_cutoff)
         .order_by(Event.ts.desc())
         .limit(20)
     ).all()
@@ -117,7 +120,7 @@ def pending_unlock_requests(child_id: str, db: Session) -> list[dict]:
         select(AuditLog.new_value_json).where(
             AuditLog.child_id == child_id,
             AuditLog.action == REQUEST_DENIED_ACTION,
-            AuditLog.ts_utc >= cutoff,
+            AuditLog.ts_utc >= audit_cutoff,
         )
     ).all()
     for raw in denials:
@@ -157,7 +160,7 @@ def build_child_report(child: Child, db: Session) -> dict:
     # Stored timestamps are ISO-8601 UTC, so a one-day margin keeps the string filter safe.
     events = db.scalars(
         select(Event)
-        .where(Event.child_id == child.id, Event.ts >= (window_start - timedelta(days=1)).isoformat())
+        .where(Event.child_id == child.id, Event.ts >= format_utc_ts(window_start - timedelta(days=1)))
         .order_by(Event.ts.desc())
     ).all()
 

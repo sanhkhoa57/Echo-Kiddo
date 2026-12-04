@@ -10,7 +10,7 @@ from server.models.device import Device
 from server.models.user import User
 from server.models.event import Event
 from server.models.audit_log import AuditLog
-from server.schemas.event import EventBatchRequest, EventBatchResponse
+from server.schemas.event import EventBatchRequest, EventBatchResponse, format_utc_ts
 from server.auth.dependencies import (
     get_current_device,
     require_parent,
@@ -113,7 +113,7 @@ async def purge_child_events(
 
 def purge_events_older_than_90_days(db: Session) -> int:
     """Retention background worker: deletes events older than 90 days (FR-F3-04)."""
-    cutoff = (datetime.now(timezone.utc) - timedelta(days=90)).isoformat()
+    cutoff = format_utc_ts(datetime.now(timezone.utc) - timedelta(days=90))
     deleted = db.query(Event).filter(Event.ts < cutoff).delete()
     if deleted > 0:
         db.commit()

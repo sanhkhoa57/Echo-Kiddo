@@ -386,6 +386,88 @@ def test_batch_events_idempotency_and_url_rejection(test_app_and_db):
     assert res_bad.status_code == 422
 
 
+def test_batch_events_rejects_invalid_ts_and_orders_normalized_offsets(test_app_and_db):
+    """Verify /api/v1/events/batch rejects non-ISO/naive ts and stores UTC-normalized timestamps."""
+    client, SessionLocal = test_app_and_db
+
+    db = SessionLocal()
+    user = User(email="parent_ts@example.com", password_hash="hash")
+    db.add(user)
+    db.commit()
+    child = Child(parent_id=user.id, display_name="Kid TS")
+    db.add(child)
+    db.commit()
+    device = Device(child_id=child.id, device_name="PC-TS", fingerprint_hash="c" * 64)
+    db.add(device)
+    db.commit()
+    user_id, child_id, device_id = user.id, child.id, device.id
+    db.close()
+
+    from server.auth.security import create_jwt_token
+    from datetime import timedelta
+    device_token = create_jwt_token(
+        data={"sub": device_id, "child_id": child_id, "type": "device_access"},
+        expires_delta=timedelta(minutes=15),
+    )
+    parent_token = create_jwt_token(
+        data={"sub": user_id, "email": "parent_ts@example.com", "role": "parent"},
+        expires_delta=timedelta(hours=1),
+    )
+    dev_headers = {"Authorization": f"Bearer {device_token}"}
+    parent_headers = {"Authorization": f"Bearer {parent_token}"}
+
+    for bad_ts in ("not-a-timestamp", "2026-11-10T16:00:00"):
+        res_invalid = client.post("/api/v1/events/batch", json={
+            "events": [{
+                "idempotency_key": f"bad_{bad_ts}",
+                "ts": bad_ts,
+                "device_id": device_id,
+                "child_id": child_id,
+                "type": "domain_query",
+                "subject": "wikipedia.org",
+                "duration_sec": 0,
+                "policy_id": "pol_1",
+            }]
+        }, headers=dev_headers)
+        assert res_invalid.status_code == 422
+
+    # Offset +07:00 at 23:00 local == 16:00 UTC, earlier than 16:05 UTC
+    res_ok = client.post("/api/v1/events/batch", json={
+        "events": [
+            {
+                "idempotency_key": "ts_earlier_offset",
+                "ts": "2026-11-10T23:00:00+07:00",
+                "device_id": device_id,
+                "child_id": child_id,
+                "type": "app_start",
+                "subject": "calc.exe",
+                "duration_sec": 30,
+                "policy_id": "pol_1",
+            },
+            {
+                "idempotency_key": "ts_later_utc",
+                "ts": "2026-11-10T16:05:00Z",
+                "device_id": device_id,
+                "child_id": child_id,
+                "type": "app_stop",
+                "subject": "calc.exe",
+                "duration_sec": 30,
+                "policy_id": "pol_1",
+            },
+        ]
+    }, headers=dev_headers)
+    assert res_ok.status_code == 200
+    assert res_ok.json()["accepted_count"] == 2
+
+    csv_res = client.get(f"/api/v1/reports/export/csv?child_id={child_id}", headers=parent_headers)
+    assert csv_res.status_code == 200
+    lines = [line.split(",")[0] for line in csv_res.text.strip().splitlines()[1:]]
+    assert lines == [
+        "2026-11-10T16:05:00.000000Z",
+        "2026-11-10T16:00:00.000000Z",
+    ]
+
+
 def test_websocket_command_dispatch_and_ack(test_app_and_db):
     """Verify WebSocket realtime command dispatch and COMMAND_ACK handling."""
     client, SessionLocal = test_app_and_db
