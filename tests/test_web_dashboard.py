@@ -1,6 +1,7 @@
 """Tests for Web Dashboard HTML routes and session flows."""
 import os
 import re
+from datetime import timedelta
 from io import BytesIO
 import pytest
 from fastapi.testclient import TestClient
@@ -18,6 +19,7 @@ from server.auth.security import (
     create_jwt_token,
     SESSION_COOKIE_EXPIRE_HOURS,
 )
+from server.routers.reports import local_tz
 from server.routers.web import SESSION_COOKIE_NAME, CSRF_COOKIE_NAME
 
 
@@ -71,6 +73,17 @@ def test_dashboard_offers_parent_pin_setting(web_test_client):
     assert "Mã PIN phụ huynh" in page and 'id="pinForm"' in page
     assert 'data-set="false"' in page and "Đặt mã PIN" in page
     client.cookies.clear()
+
+
+@pytest.mark.parametrize(("configured_offset", "expected_minutes"), [
+    ("-330", -330),
+    ("invalid", 420),
+    ("1440", 420),
+])
+def test_report_timezone_falls_back_for_invalid_offset(monkeypatch, configured_offset, expected_minutes):
+    monkeypatch.setenv("OGK_TZ_OFFSET_MIN", configured_offset)
+
+    assert local_tz().utcoffset(None) == timedelta(minutes=expected_minutes)
 
 
 def test_login_page_renders(web_test_client):
@@ -279,6 +292,11 @@ def test_child_view_role_is_read_only_and_scoped(web_test_client):
     login = web_test_client.post("/login", data=_login_form(web_test_client), follow_redirects=False)
     parent_cookie = login.cookies.get(SESSION_COOKIE_NAME)
     web_test_client.cookies.clear()
+    sibling = web_test_client.post("/api/v1/children",
+                                   headers={"Authorization": f"Bearer {parent_cookie}"},
+                                   json={"display_name": "Bé Lan"})
+    assert sibling.status_code == 201
+    sibling_id = sibling.json()["id"]
 
     page = web_test_client.get("/child-view", cookies={SESSION_COOKIE_NAME: parent_cookie})
     import re
@@ -297,6 +315,8 @@ def test_child_view_role_is_read_only_and_scoped(web_test_client):
     # Read: own report and audit log
     assert web_test_client.get("/api/v1/reports/chd_dash_01", headers=kid).status_code == 200
     assert web_test_client.get("/api/v1/audit/chd_dash_01", headers=kid).status_code == 200
+    assert web_test_client.get(f"/api/v1/reports/{sibling_id}", headers=kid).status_code == 404
+    assert web_test_client.get(f"/api/v1/audit/{sibling_id}", headers=kid).status_code == 404
     # Write: parent-only endpoints are forbidden
     assert web_test_client.get("/api/v1/policy/chd_dash_01", headers=kid).status_code == 403
     assert web_test_client.post("/api/v1/commands", headers=kid,

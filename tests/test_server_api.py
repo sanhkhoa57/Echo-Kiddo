@@ -3,6 +3,7 @@ import os
 os.environ["OGK_TESTING"] = "1"
 
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
@@ -331,7 +332,7 @@ def test_batch_events_idempotency_and_url_rejection(test_app_and_db):
     )
     headers = {"Authorization": f"Bearer {device_token}"}
 
-    # 1. Valid batch of 2 events
+    # 1. A single upload can include the same event more than once.
     batch_payload = {
         "events": [
             {
@@ -356,16 +357,33 @@ def test_batch_events_idempotency_and_url_rejection(test_app_and_db):
             }
         ]
     }
-    res_batch = client.post("/api/v1/events/batch", json=batch_payload, headers=headers)
+    event_one, event_two = batch_payload["events"]
+    combined_batch = {"events": [event_one, event_two, event_one]}
+    res_batch = client.post("/api/v1/events/batch", json=combined_batch, headers=headers)
     assert res_batch.status_code == 200
-    assert res_batch.json()["accepted_count"] == 2
-    assert res_batch.json()["duplicate_count"] == 0
+    assert res_batch.json() == {
+        "accepted_count": 2,
+        "duplicate_count": 1,
+        "acked_keys": ["idemp_101", "idemp_102", "idemp_101"],
+    }
+    with SessionLocal() as db:
+        assert db.query(Event).count() == 2
 
     # 2. Resending same batch -> must deduplicate (accepted: 0, duplicate: 2)
     res_resend = client.post("/api/v1/events/batch", json=batch_payload, headers=headers)
     assert res_resend.status_code == 200
     assert res_resend.json()["accepted_count"] == 0
     assert res_resend.json()["duplicate_count"] == 2
+
+    overlapping = {"events": [{**event_one, "idempotency_key": "idemp_overlap"}]}
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        uploads = [executor.submit(client.post, "/api/v1/events/batch", json=overlapping, headers=headers)
+                   for _ in range(2)]
+        responses = [upload.result() for upload in uploads]
+    assert all(response.status_code == 200 for response in responses)
+    counts = sorted((response.json()["accepted_count"], response.json()["duplicate_count"])
+                    for response in responses)
+    assert counts == [(0, 1), (1, 0)]
 
     # 3. Reject full URL path in subject (HTTP 422)
     bad_batch = {
@@ -386,9 +404,182 @@ def test_batch_events_idempotency_and_url_rejection(test_app_and_db):
     assert res_bad.status_code == 422
 
 
-def test_websocket_command_dispatch_and_ack(test_app_and_db):
+def test_batch_events_rejects_invalid_ts_and_orders_normalized_offsets(test_app_and_db):
+    """Verify /api/v1/events/batch rejects non-ISO/naive ts and stores UTC-normalized timestamps."""
+    client, SessionLocal = test_app_and_db
+
+    db = SessionLocal()
+    user = User(email="parent_ts@example.com", password_hash="hash")
+    db.add(user)
+    db.commit()
+    child = Child(parent_id=user.id, display_name="Kid TS")
+    db.add(child)
+    db.commit()
+    device = Device(child_id=child.id, device_name="PC-TS", fingerprint_hash="c" * 64)
+    db.add(device)
+    db.commit()
+    user_id, child_id, device_id = user.id, child.id, device.id
+    db.close()
+
+    from server.auth.security import create_jwt_token
+    from datetime import timedelta
+    device_token = create_jwt_token(
+        data={"sub": device_id, "child_id": child_id, "type": "device_access"},
+        expires_delta=timedelta(minutes=15),
+    )
+    parent_token = create_jwt_token(
+        data={"sub": user_id, "email": "parent_ts@example.com", "role": "parent"},
+        expires_delta=timedelta(hours=1),
+    )
+    dev_headers = {"Authorization": f"Bearer {device_token}"}
+    parent_headers = {"Authorization": f"Bearer {parent_token}"}
+
+    for bad_ts in ("not-a-timestamp", "2026-11-10T16:00:00"):
+        res_invalid = client.post("/api/v1/events/batch", json={
+            "events": [{
+                "idempotency_key": f"bad_{bad_ts}",
+                "ts": bad_ts,
+                "device_id": device_id,
+                "child_id": child_id,
+                "type": "domain_query",
+                "subject": "wikipedia.org",
+                "duration_sec": 0,
+                "policy_id": "pol_1",
+            }]
+        }, headers=dev_headers)
+        assert res_invalid.status_code == 422
+
+    # Offset +07:00 at 23:00 local == 16:00 UTC, earlier than 16:05 UTC
+    res_ok = client.post("/api/v1/events/batch", json={
+        "events": [
+            {
+                "idempotency_key": "ts_earlier_offset",
+                "ts": "2026-11-10T23:00:00+07:00",
+                "device_id": device_id,
+                "child_id": child_id,
+                "type": "app_start",
+                "subject": "calc.exe",
+                "duration_sec": 30,
+                "policy_id": "pol_1",
+            },
+            {
+                "idempotency_key": "ts_later_utc",
+                "ts": "2026-11-10T16:05:00Z",
+                "device_id": device_id,
+                "child_id": child_id,
+                "type": "app_stop",
+                "subject": "calc.exe",
+                "duration_sec": 30,
+                "policy_id": "pol_1",
+            },
+        ]
+    }, headers=dev_headers)
+    assert res_ok.status_code == 200
+    assert res_ok.json()["accepted_count"] == 2
+
+    csv_res = client.get(f"/api/v1/reports/export/csv?child_id={child_id}", headers=parent_headers)
+    assert csv_res.status_code == 200
+    lines = [line.split(",")[0] for line in csv_res.text.strip().splitlines()[1:]]
+    assert lines == [
+        "2026-11-10T16:05:00.000000Z",
+        "2026-11-10T16:00:00.000000Z",
+    ]
+
+
+def test_batch_events_supports_postgresql_and_generic_dialects(test_app_and_db, monkeypatch):
+    """Verify event batch ingestion builds valid PostgreSQL ON CONFLICT SQL and handles other dialects."""
+    from sqlalchemy.dialects import postgresql
+    from server.routers import events as events_router
+
+    # 1. PostgreSQL dialect must emit native ON CONFLICT (idempotency_key) DO NOTHING SQL
+    sample_rows = [
+        {
+            "idempotency_key": "pg_key_1",
+            "ts": "2026-11-10T16:00:00.000000Z",
+            "device_id": "dev_1",
+            "child_id": "child_1",
+            "type": "domain_query",
+            "subject": "wikipedia.org",
+            "duration_sec": 5,
+            "policy_id": "pol_1",
+        }
+    ]
+    pg_stmt = events_router.build_idempotent_event_insert("postgresql", sample_rows)
+    compiled_pg = str(pg_stmt.compile(dialect=postgresql.dialect()))
+    assert "ON CONFLICT (idempotency_key) DO NOTHING" in compiled_pg
+    assert "RETURNING" in compiled_pg
+
+    # 2. Generic dialect fallback (neither sqlite nor postgresql) still deduplicates end-to-end
+    client, SessionLocal = test_app_and_db
+    with SessionLocal() as db:
+        user = User(email="parent_dialect@example.com", password_hash="hash")
+        db.add(user)
+        db.commit()
+        child = Child(parent_id=user.id, display_name="Kid Dialect")
+        db.add(child)
+        db.commit()
+        device = Device(child_id=child.id, device_name="PC-Dialect", fingerprint_hash="d" * 64)
+        db.add(device)
+        db.commit()
+        device_id, child_id = device.id, child.id
+
+    from server.auth.security import create_jwt_token
+    from datetime import timedelta
+    device_token = create_jwt_token(
+        data={"sub": device_id, "child_id": child_id, "type": "device_access"},
+        expires_delta=timedelta(minutes=15),
+    )
+    headers = {"Authorization": f"Bearer {device_token}"}
+
+    monkeypatch.setattr(events_router, "_session_dialect_name", lambda _db: "generic_sql")
+
+    e1 = {
+        "idempotency_key": "gen_101",
+        "ts": "2026-11-10T16:00:00Z",
+        "device_id": device_id,
+        "child_id": child_id,
+        "type": "domain_query",
+        "subject": "wikipedia.org",
+        "duration_sec": 10,
+        "policy_id": "pol_1",
+    }
+    e2 = {
+        "idempotency_key": "gen_102",
+        "ts": "2026-11-10T16:01:00Z",
+        "device_id": device_id,
+        "child_id": child_id,
+        "type": "app_start",
+        "subject": "notepad.exe",
+        "duration_sec": 0,
+        "policy_id": "pol_1",
+    }
+    res_first = client.post("/api/v1/events/batch", json={"events": [e1, e2, e1]}, headers=headers)
+    assert res_first.status_code == 200
+    assert res_first.json() == {
+        "accepted_count": 2,
+        "duplicate_count": 1,
+        "acked_keys": ["gen_101", "gen_102", "gen_101"],
+    }
+
+    res_second = client.post("/api/v1/events/batch", json={"events": [e1, e2]}, headers=headers)
+    assert res_second.status_code == 200
+    assert res_second.json() == {
+        "accepted_count": 0,
+        "duplicate_count": 2,
+        "acked_keys": ["gen_101", "gen_102"],
+    }
+    with SessionLocal() as db:
+        assert db.query(Event).filter(Event.child_id == child_id).count() == 2
+
+
+def test_websocket_command_dispatch_and_ack(test_app_and_db, monkeypatch):
     """Verify WebSocket realtime command dispatch and COMMAND_ACK handling."""
     client, SessionLocal = test_app_and_db
+    from server.routers import ws as ws_router
+    from server.services import command_hub as hub_module
+
+    monkeypatch.setattr(ws_router, "SessionLocal", SessionLocal)
+    monkeypatch.setattr(hub_module, "MAX_PENDING_COMMANDS_PER_DEVICE", 1)
 
     # Setup parent, child, device
     db = SessionLocal()
@@ -433,6 +624,14 @@ def test_websocket_command_dispatch_and_ack(test_app_and_db):
         assert received_msg["command"] == "LOCK_NOW"
         assert "signature" in received_msg
         command_id = received_msg["command_id"]
+
+        full = client.post("/api/v1/commands", json={
+            "child_id": child_id,
+            "command": "UNLOCK",
+        }, headers=parent_headers)
+        assert full.status_code == 503
+        pending = hub_module.command_hub.get_pending_commands(device_id)
+        assert [item["command_id"] for item in pending] == [command_id]
 
         # Agent sends back COMMAND_ACK
         ws.send_json({

@@ -43,7 +43,7 @@ Tuân thủ nghiêm ngặt Mục 2 của `docs/technical-specification.md`:
 │   └── templates/               # Giao diện Phụ huynh, "Hôm nay em đã dùng gì", Audit Trail
 ├── demo/                        # Kịch bản Demo & Seeder dữ liệu mẫu (seed_demo.py)
 ├── docs/                        # Tài liệu đặc tả: Kiến trúc, Chức năng, Kỹ thuật, Privacy, Threat Model
-└── tests/                       # 250 automated test cases (Unit & E2E Integration)
+└── tests/                       # Kiểm thử tự động (unit và tích hợp đầu-cuối)
 ```
 
 ---
@@ -104,7 +104,7 @@ Khi đổi model: `alembic -c server/alembic.ini revision --autogenerate -m "mô
 .\scripts\run_dev.ps1 server      # Khởi động Server qua HTTPS trên 0.0.0.0:8000
 .\scripts\run_dev.ps1 agent       # Khởi động Agent có Certificate Pinning
 .\scripts\run_dev.ps1 tray        # Khởi động Tray UI hiển thị trực quan
-.\scripts\run_dev.ps1 all         # Tự động setup + chạy toàn bộ bộ kiểm thử + benchmark M4
+.\scripts\run_dev.ps1 all         # Tự động setup + chạy toàn bộ kiểm thử + benchmark M4
 
 # Cách 2: Sử dụng Python trực tiếp
 python scripts/setup_lab.py
@@ -161,11 +161,11 @@ python agent/cleanup/ogk_cleanup.py --pin 1234
 
 ## 5. Chạy Kiểm Thử & Đo Lường Hiệu Năng (M4)
 
-### 5.1. Chạy Toàn Bộ Test Suite (250 Tests)
+### 5.1. Chạy Toàn Bộ Test Suite
 ```powershell
 pytest -v
 ```
-Toàn bộ 250 kiểm thử bao gồm:
+Bộ kiểm thử bao gồm:
 - **Unit Tests**: Mã hóa Argon2id, chống IDOR, xác thực chữ ký HMAC-SHA256, kiểm tra ma trận 7x48, đồng hồ đơn điệu `time.monotonic()`, phát hiện chỉnh lùi giờ, Suffix Trie $O(k)$, cache DNS TTL.
 - **5 Kịch bản Tích hợp End-to-End**:
   1. Quy trình Ghép đôi thiết bị (Nghị định 13/2023).

@@ -71,19 +71,6 @@ async def send_urgent_command(
             detail="Không tìm thấy thiết bị nào đang hoạt động của trẻ này.",
         )
 
-    dispatched = []
-    for dev in devices:
-        res = await command_hub.send_command(
-            device_id=dev.id,
-            command=payload.command,
-            params=payload.params,
-        )
-        dispatched.append({
-            "device_id": dev.id,
-            "command_id": res["command_id"],
-            "realtime": command_hub.is_connected(dev.id),
-        })
-
     # Record AuditLog
     audit = AuditLog(
         actor_id=current_user.id,
@@ -94,10 +81,19 @@ async def send_urgent_command(
         new_value_json=json.dumps({"command": payload.command, "params": payload.params}, ensure_ascii=False),
     )
     db.add(audit)
-    db.commit()
+    accepted = await command_hub.send_commands(
+        [dev.id for dev in devices], payload.command, payload.params, before_enqueue=db.commit,
+    )
 
     return {
         "status": "DISPATCHED",
         "command": payload.command,
-        "targets": dispatched,
+        "targets": [
+            {
+                "device_id": device_id,
+                "command_id": result["command_id"],
+                "realtime": command_hub.is_connected(device_id),
+            }
+            for device_id, result in accepted.items()
+        ],
     }

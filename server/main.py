@@ -31,6 +31,7 @@ from server.routers import (
     family,
 )
 from server.auth.security import decode_jwt_token, verify_csrf_token
+from server.services.command_hub import CommandQueueFull
 
 
 async def retention_cleanup_worker():
@@ -76,6 +77,14 @@ app = FastAPI(
 # Attach rate limiter
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+
+
+@app.exception_handler(CommandQueueFull)
+async def command_queue_full_handler(request: Request, exc: CommandQueueFull):
+    return JSONResponse(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        content={"detail": "Hàng đợi lệnh của thiết bị đã đầy. Hãy thử lại sau khi thiết bị đồng bộ."},
+    )
 
 
 # Custom validation error handler for strict 422 HTTP responses

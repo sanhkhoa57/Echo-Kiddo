@@ -145,6 +145,28 @@ def test_audit_api_redacts_secret_keys(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_full_command_queue_preserves_old_commands_and_other_targets(monkeypatch):
+    from server.services import command_hub as hub_module
+
+    monkeypatch.setattr(hub_module, "MAX_PENDING_COMMANDS_PER_DEVICE", 1)
+    hub = CommandHub()
+    purge = await hub.send_command("offline", "PURGE_DATA")
+    committed = []
+
+    with pytest.raises(hub_module.CommandQueueFull):
+        await hub.send_commands(["available", "offline"], "LOCK_NOW", before_enqueue=lambda: committed.append(True))
+
+    assert hub.get_pending_commands("offline") == [purge]
+    assert not hub.get_pending_commands("available")
+    assert not committed
+
+    hub.ack_command_ids("offline", [purge["command_id"]])
+    sent = await hub.send_commands(["available", "offline"], "LOCK_NOW", before_enqueue=lambda: committed.append(True))
+    assert set(sent) == {"available", "offline"}
+    assert committed == [True]
+
+
+@pytest.mark.asyncio
 async def test_command_hub_ack_ids_and_disconnect_closes_socket():
     """ack_command_ids removes heartbeat-delivered commands; disconnect(device_id) closes WS and clears queue."""
     hub = CommandHub()

@@ -4,7 +4,9 @@ import hmac
 import hashlib
 import json
 import uuid
+from collections.abc import Callable
 from datetime import datetime, timezone
+from threading import Lock
 from typing import Any
 from fastapi import WebSocket
 
@@ -15,6 +17,10 @@ MAX_PENDING_COMMANDS_PER_DEVICE = 100
 WS_SEND_TIMEOUT_SEC = 4.0
 
 
+class CommandQueueFull(Exception):
+    """A target device has no space for another unacknowledged command."""
+
+
 class CommandHub:
     """Manages WebSocket connections and immediate dispatch of urgent commands."""
 
@@ -23,18 +29,14 @@ class CommandHub:
         self.active_connections: dict[str, WebSocket] = {}
         # device_id -> list of unacknowledged command dictionaries
         self.pending_commands: dict[str, list[dict[str, Any]]] = {}
-        self._lock: asyncio.Lock | None = None
-
-    @property
-    def lock(self) -> asyncio.Lock:
-        if self._lock is None:
-            self._lock = asyncio.Lock()
-        return self._lock
+        # Heartbeat acknowledgements arrive on worker threads. Hold the lock only for
+        # synchronous work and release it before sending anything over a socket.
+        self._lock = Lock()
 
     async def connect(self, device_id: str, websocket: WebSocket) -> None:
         await websocket.accept()
         previous: WebSocket | None = None
-        async with self.lock:
+        with self._lock:
             previous = self.active_connections.get(device_id)
             self.active_connections[device_id] = websocket
             queued = list(self.pending_commands.setdefault(device_id, []))
@@ -60,7 +62,7 @@ class CommandHub:
         clear_pending: bool = False,
     ) -> None:
         to_close: WebSocket | None = None
-        async with self.lock:
+        with self._lock:
             current = self.active_connections.get(device_id)
             if current is not None and (websocket is None or current is websocket):
                 del self.active_connections[device_id]
@@ -75,7 +77,8 @@ class CommandHub:
                 pass
 
     def is_connected(self, device_id: str) -> bool:
-        return device_id in self.active_connections
+        with self._lock:
+            return device_id in self.active_connections
 
     def sign_command(self, cmd_id: str, command: str, issued_at_utc: str, params: dict) -> str:
         """Computes HMAC-SHA256 signature for urgent command."""
@@ -91,12 +94,43 @@ class CommandHub:
         params: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Dispatches an urgent command via WebSocket (latency < 5s) or queues for Heartbeat."""
+        commands = await self.send_commands([device_id], command, params)
+        return commands[device_id]
+
+    async def send_commands(
+        self,
+        device_ids: list[str],
+        command: str,
+        params: dict[str, Any] | None = None,
+        *,
+        before_enqueue: Callable[[], None] | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Accept all targets together, then deliver to their active sockets."""
+        deliveries = []
+        commands = {device_id: self._build_command(command, params) for device_id in device_ids}
+        with self._lock:
+            if any(len(self.pending_commands.get(device_id, ())) >= MAX_PENDING_COMMANDS_PER_DEVICE
+                   for device_id in commands):
+                raise CommandQueueFull
+            if before_enqueue is not None:
+                before_enqueue()
+            for device_id, payload in commands.items():
+                self.pending_commands.setdefault(device_id, []).append(payload)
+                ws = self.active_connections.get(device_id)
+                if ws is not None:
+                    deliveries.append(self._deliver(device_id, ws, payload))
+
+        if deliveries:
+            await asyncio.gather(*deliveries)
+        return commands
+
+    def _build_command(self, command: str, params: dict[str, Any] | None) -> dict[str, Any]:
         cmd_id = f"cmd_{uuid.uuid4().hex[:16]}"
         now_utc = datetime.now(timezone.utc).isoformat()
         params_dict = params or {}
         sig = self.sign_command(cmd_id, command, now_utc, params_dict)
 
-        payload = {
+        return {
             "msg_type": "URGENT_COMMAND",
             "command_id": cmd_id,
             "command": command,
@@ -105,21 +139,11 @@ class CommandHub:
             "signature": sig,
         }
 
-        async with self.lock:
-            queue = self.pending_commands.setdefault(device_id, [])
-            queue.append(payload)
-            if len(queue) > MAX_PENDING_COMMANDS_PER_DEVICE:
-                del queue[:-MAX_PENDING_COMMANDS_PER_DEVICE]
-            ws = self.active_connections.get(device_id)
-
-        # Network I/O runs OUTSIDE self.lock so a stalled socket never blocks other devices
-        if ws is not None:
-            try:
-                await asyncio.wait_for(ws.send_json(payload), timeout=WS_SEND_TIMEOUT_SEC)
-            except Exception:
-                await self.disconnect(device_id, ws)
-
-        return payload
+    async def _deliver(self, device_id: str, ws: WebSocket, payload: dict[str, Any]) -> None:
+        try:
+            await asyncio.wait_for(ws.send_json(payload), timeout=WS_SEND_TIMEOUT_SEC)
+        except Exception:
+            await self.disconnect(device_id, ws)
 
     async def handle_ack(self, device_id: str, ack_payload: dict[str, Any]) -> bool:
         """Removes acknowledged command from pending queue upon COMMAND_ACK."""
@@ -127,9 +151,7 @@ class CommandHub:
         if not cmd_id:
             return False
 
-        async with self.lock:
-            queue = self.pending_commands.get(device_id, [])
-            self.pending_commands[device_id] = [c for c in queue if c["command_id"] != cmd_id]
+        self.ack_command_ids(device_id, [cmd_id])
         return True
 
     def ack_command_ids(self, device_id: str, command_ids: list[str]) -> int:
@@ -137,16 +159,19 @@ class CommandHub:
         if not command_ids:
             return 0
         acked = set(command_ids)
-        queue = self.pending_commands.get(device_id)
-        if not queue:
-            return 0
-        before = len(queue)
-        self.pending_commands[device_id] = [c for c in queue if c["command_id"] not in acked]
-        return before - len(self.pending_commands[device_id])
+        with self._lock:
+            queue = self.pending_commands.get(device_id, [])
+            remaining = [c for c in queue if c["command_id"] not in acked]
+            if remaining:
+                self.pending_commands[device_id] = remaining
+            else:
+                self.pending_commands.pop(device_id, None)
+            return len(queue) - len(remaining)
 
     def get_pending_commands(self, device_id: str) -> list[dict[str, Any]]:
         """Returns pending commands for inclusion in 60s Heartbeat response."""
-        return list(self.pending_commands.get(device_id, []))
+        with self._lock:
+            return list(self.pending_commands.get(device_id, []))
 
 
 # Global Singleton Command Hub

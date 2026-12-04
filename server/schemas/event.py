@@ -1,9 +1,36 @@
 """Event Pydantic v2 Schema - STRICT 7-field enforcement (Section F3 & BR-07)."""
 import re
+from datetime import datetime, timezone
 from enum import Enum
 from typing import Annotated
 import tldextract
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+_ISO_TS_RE = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?"
+    r"(?:[Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
+)
+
+
+def format_utc_ts(dt: datetime) -> str:
+    """Format a timezone-aware datetime as canonical fixed-width UTC ISO-8601 (27 chars)."""
+    utc = dt.astimezone(timezone.utc)
+    return utc.isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+
+def normalize_iso_utc_timestamp(value: str) -> str:
+    """Validate an ISO-8601 timestamp with explicit timezone and normalize to UTC."""
+    if not isinstance(value, str) or not _ISO_TS_RE.fullmatch(value):
+        raise ValueError(
+            "ts must be a valid ISO-8601 timestamp with timezone (e.g. 2026-11-10T15:30:00Z)."
+        )
+    iso_candidate = value[:10] + "T" + value[11:]
+    if iso_candidate[-1] in ("Z", "z"):
+        iso_candidate = iso_candidate[:-1] + "+00:00"
+    try:
+        return format_utc_ts(datetime.fromisoformat(iso_candidate))
+    except (ValueError, OverflowError) as exc:
+        raise ValueError("ts is not a valid calendar timestamp.") from exc
 
 
 class EventType(str, Enum):
@@ -60,6 +87,11 @@ class EventCreate(BaseModel):
     subject: Annotated[str, Field(min_length=1, max_length=255, description="Application filename OR eTLD+1 domain")]
     duration_sec: Annotated[int, Field(ge=0, default=0)]
     policy_id: Annotated[str, Field(min_length=1, max_length=36)]
+
+    @field_validator("ts")
+    @classmethod
+    def validate_and_normalize_ts(cls, v: str) -> str:
+        return normalize_iso_utc_timestamp(v)
 
     @field_validator("subject")
     @classmethod

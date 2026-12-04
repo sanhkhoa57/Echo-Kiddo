@@ -22,6 +22,7 @@ from server.routers.reports import (
     pending_unlock_requests,
 )
 from server.schemas.child import ChildCreate, ChildResponse
+from server.schemas.event import format_utc_ts
 from server.services.command_hub import command_hub
 from server.routers.heartbeat import LIVE_USAGE
 from server.services.policy_service import create_default_policy_for_child
@@ -137,7 +138,7 @@ async def approve_request(
     # Claim the approval atomically BEFORE dispatching ADD_TIME_15M to prevent double-grant race
     db.add(Event(
         idempotency_key=override_key_for(req.idempotency_key),
-        ts=datetime.now(timezone.utc).isoformat(),
+        ts=format_utc_ts(datetime.now(timezone.utc)),
         device_id=req.device_id,
         child_id=child.id,
         type="override_granted",
@@ -154,25 +155,24 @@ async def approve_request(
         old_value_json=json.dumps({"request_key": req.idempotency_key, "requested_at": req.ts}),
         new_value_json=json.dumps({"command": "ADD_TIME_15M", "bonus_seconds": BONUS_SECONDS}),
     ))
-    try:
-        db.commit()
-    except IntegrityError:
-        db.rollback()
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Yêu cầu này đã được duyệt trước đó.",
-        ) from None
+    def record_approval() -> None:
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Yêu cầu này đã được duyệt trước đó.",
+            ) from None
 
     devices = db.query(Device).filter(Device.child_id == child.id, Device.token_revoked == 0).all()
     targets = [d for d in devices if d.id == req.device_id] or devices
-    dispatched = []
-    for dev in targets:
-        res = await command_hub.send_command(
-            device_id=dev.id,
-            command="ADD_TIME_15M",
-            params={"bonus_seconds": BONUS_SECONDS},
-        )
-        dispatched.append({"device_id": dev.id, "command_id": res["command_id"]})
+    accepted = await command_hub.send_commands(
+        [dev.id for dev in targets], "ADD_TIME_15M", {"bonus_seconds": BONUS_SECONDS},
+        before_enqueue=record_approval,
+    )
+    dispatched = [{"device_id": device_id, "command_id": cmd["command_id"]}
+                  for device_id, cmd in accepted.items()]
 
     return {"status": "APPROVED", "bonus_seconds": BONUS_SECONDS, "targets": dispatched}
 

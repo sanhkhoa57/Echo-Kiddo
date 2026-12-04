@@ -27,6 +27,62 @@ def test_event_create_valid():
     assert evt.subject == "wikipedia.org"
     assert evt.type == EventType.DOMAIN_QUERY
     assert evt.duration_sec == 45
+    assert evt.ts == "2026-11-10T15:30:00.000000Z"
+
+
+@pytest.mark.parametrize("invalid_ts", [
+    "2026-11-10T15:30:00+07:60",
+    "0001-01-01T00:00:00+01:00",
+    "not-a-timestamp",
+    "9999999999999999",
+    "2026-11-10",
+    "2026-11-10T15:30:00",
+    "20261110T153000Z",
+    "2026-W46-1T15:30:00Z",
+    "2026-02-30T15:30:00Z",
+    "2026-11-10 15:30:00Z",
+])
+def test_event_create_rejects_invalid_or_naive_timestamps(invalid_ts):
+    """Verify ts rejects arbitrary strings, bare dates, and timezone-naive timestamps."""
+    with pytest.raises(ValidationError):
+        EventCreate(
+            idempotency_key="evt_bad_ts",
+            ts=invalid_ts,
+            device_id="dev_123",
+            child_id="child_456",
+            type=EventType.DOMAIN_QUERY,
+            subject="wikipedia.org",
+            duration_sec=0,
+            policy_id="pol_001",
+        )
+
+
+def test_event_create_normalizes_utc_and_offset_timestamps():
+    """Verify valid ISO-8601 timestamps with offsets normalize to canonical 27-char UTC."""
+    evt_offset = EventCreate(
+        idempotency_key="evt_tz_offset",
+        ts="2026-11-10T22:30:00+07:00",
+        device_id="dev_123",
+        child_id="child_456",
+        type=EventType.APP_START,
+        subject="notepad.exe",
+        duration_sec=0,
+        policy_id="pol_001",
+    )
+    evt_subsec = EventCreate(
+        idempotency_key="evt_tz_subsec",
+        ts="2026-11-10T15:30:00.500000+00:00",
+        device_id="dev_123",
+        child_id="child_456",
+        type=EventType.APP_STOP,
+        subject="notepad.exe",
+        duration_sec=1,
+        policy_id="pol_001",
+    )
+    assert evt_offset.ts == "2026-11-10T15:30:00.000000Z"
+    assert evt_subsec.ts == "2026-11-10T15:30:00.500000Z"
+    assert len(evt_subsec.ts) <= 30
+    assert evt_offset.ts < evt_subsec.ts
 
 
 def test_event_create_rejects_extra_fields():

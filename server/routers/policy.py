@@ -1,5 +1,6 @@
 """Policy Router (/api/v1/policy)."""
 import asyncio
+import logging
 from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.orm import Session
@@ -20,9 +21,10 @@ from server.services.policy_service import (
     ensure_policy_signature,
     update_policy_for_child,
 )
-from server.services.command_hub import command_hub
+from server.services.command_hub import CommandQueueFull, command_hub
 
 router = APIRouter(prefix="/api/v1/policy", tags=["Policy"])
+logger = logging.getLogger(__name__)
 
 
 @router.get("", response_model=PolicyResponse)
@@ -82,10 +84,14 @@ async def update_child_policy(
     # Push POLICY_UPDATED to all online devices of this child
     devices = db.query(Device).filter(Device.child_id == child.id, Device.token_revoked == 0).all()
     for dev in devices:
-        await command_hub.send_command(
-            device_id=dev.id,
-            command="POLICY_UPDATED",
-            params={"new_version": updated.version},
-        )
+        try:
+            await command_hub.send_command(
+                device_id=dev.id,
+                command="POLICY_UPDATED",
+                params={"new_version": updated.version},
+            )
+        except CommandQueueFull:
+            # The saved policy version is already returned by the next heartbeat.
+            logger.warning("Device %s will receive policy version %s on heartbeat", dev.id, updated.version)
 
     return updated
