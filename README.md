@@ -43,7 +43,7 @@ Tuân thủ nghiêm ngặt Mục 2 của `docs/technical-specification.md`:
 │   └── templates/               # Giao diện Phụ huynh, "Hôm nay em đã dùng gì", Audit Trail
 ├── demo/                        # Kịch bản Demo & Seeder dữ liệu mẫu (seed_demo.py)
 ├── docs/                        # Tài liệu đặc tả: Kiến trúc, Chức năng, Kỹ thuật, Privacy, Threat Model
-└── tests/                       # 250 automated test cases (Unit & E2E Integration)
+└── tests/                       # Kiểm thử tự động (unit và tích hợp đầu-cuối)
 ```
 
 ---
@@ -104,7 +104,7 @@ Khi đổi model: `alembic -c server/alembic.ini revision --autogenerate -m "mô
 .\scripts\run_dev.ps1 server      # Khởi động Server qua HTTPS trên 0.0.0.0:8000
 .\scripts\run_dev.ps1 agent       # Khởi động Agent có Certificate Pinning
 .\scripts\run_dev.ps1 tray        # Khởi động Tray UI hiển thị trực quan
-.\scripts\run_dev.ps1 all         # Tự động setup + chạy toàn bộ bộ kiểm thử + benchmark M4
+.\scripts\run_dev.ps1 all         # Tự động setup + chạy toàn bộ kiểm thử + benchmark M4
 
 # Cách 2: Sử dụng Python trực tiếp
 python scripts/setup_lab.py
@@ -140,8 +140,9 @@ python agent/ui/tray_app.py
 .\scripts\build_exe.ps1     # -> release\EchoKiddoSetup.exe
 ```
 - Build 2 giai đoạn: ứng dụng được cài là bản **onedir** (`EchoKiddo.exe` + `_internal\`), nên agent và Khay khởi động khoảng 0,5 giây thay vì khoảng 2,8 giây giải nén mỗi lần như bản one-file. `EchoKiddoSetup.exe` là bản one-file có manifest `requireAdministrator`: Windows hỏi UAC một lần, trình cài không phải giải nén rồi tự khởi động lại.
-- Trình cài có ô **Thư mục cài đặt** và nút **Duyệt…** (mặc định `C:\Program Files\EchoKiddo`). Trình cài từ chối ổ mạng, gốc ổ đĩa, thư mục trong hồ sơ người dùng, Temp, ProgramData, liên kết symlink/junction và thư mục đang chứa tệp khác. Thư mục cài được đặt ACL chỉ cho SYSTEM và Administrators ghi, trước khi chép tệp.
+- Trình cài có ô **Thư mục cài đặt** và nút **Duyệt…** (mặc định `C:\Program Files\EchoKiddo`). Trình cài từ chối ổ mạng, gốc ổ đĩa, thư mục trong hồ sơ người dùng, Temp, ProgramData, liên kết symlink/junction và thư mục đang chứa tệp khác. Thư mục cài được đặt ACL chỉ cho SYSTEM và Administrators ghi, trước khi chép tệp; nếu áp ACL cho thư mục hoặc tệp con thất bại, trình cài dừng trước khi đăng ký tác vụ hay khởi chạy agent và xóa thư mục staging tạm.
 - Có thanh tiến trình và danh sách 7 bước: kiểm tra, ghép đôi, dừng bản cũ, sao chép, đăng ký tự khởi động, khởi chạy, kết nối Dashboard. Trình cài chỉ báo xong khi agent xác nhận biểu tượng Khay đã hiện và heartbeat đầu tiên tới được Dashboard (thông điệp IPC chỉ-đọc `GET_AGENT_HEALTH`).
+- Khi máy khởi động lại mà máy chủ chưa kết nối được, agent tiếp tục từ mốc giờ tin cậy gần nhất. Khoảng thời gian tắt máy chưa xác minh được nên chưa tính vào ngưỡng 7 ngày offline. Khi kết nối lại, agent dùng giờ máy chủ để cập nhật lịch và hạn mức.
 - Đường dẫn đã chọn được ghi vào mục **Apps & features** (minh bạch, không ẩn). Tác vụ `EchoKiddoAgent`, lối tắt trên Public Desktop/Start Menu và lệnh gỡ đều dùng đúng đường dẫn đó. Trình cài cũng từ chối thư mục mà thư mục cha cho tài khoản thường quyền xoá hoặc đổi tên (ví dụ `C:\msys64\EchoKiddo`), vì khi đó trẻ có thể tráo `EchoKiddo.exe`.
 - Tác vụ `EchoKiddoAgent` chạy dưới **LocalSystem** (Session 0), kích hoạt khi khởi động máy và khi đăng nhập, như dịch vụ trong thiết kế. Nhờ vậy tài khoản Standard User riêng của trẻ cũng được bảo vệ, và agent mở Khay vào phiên đang dùng qua `WTSQueryUserToken`/`CreateProcessAsUser`. Tác vụ không bị dừng sau 72 giờ (mặc định của `schtasks`), tự chạy lại khi lỗi và chạy ở mức ưu tiên bình thường. Named pipe IPC có DACL riêng: người dùng tương tác được đọc và ghi, nhưng không được tạo instance giả của pipe.
 - Gỡ cài đặt xoá tác vụ trước rồi mới dừng agent, để agent không tự bật lại sau khi DNS đã được trả. Nếu khôi phục DNS hoặc trình duyệt thất bại, `agent.db` (bản snapshot gốc duy nhất), lối tắt Cài đặt & Kết nối và thư mục cài được giữ lại để chạy lại.
@@ -161,13 +162,13 @@ python agent/cleanup/ogk_cleanup.py --pin 1234
 
 ## 5. Chạy Kiểm Thử & Đo Lường Hiệu Năng (M4)
 
-### 5.1. Chạy Toàn Bộ Test Suite (250 Tests)
+### 5.1. Chạy Toàn Bộ Test Suite
 ```powershell
 pytest -v
 ```
-Toàn bộ 250 kiểm thử bao gồm:
+Bộ kiểm thử bao gồm:
 - **Unit Tests**: Mã hóa Argon2id, chống IDOR, xác thực chữ ký HMAC-SHA256, kiểm tra ma trận 7x48, đồng hồ đơn điệu `time.monotonic()`, phát hiện chỉnh lùi giờ, Suffix Trie $O(k)$, cache DNS TTL.
-- **5 Kịch bản Tích hợp End-to-End**:
+- **6 Kịch bản Tích hợp End-to-End**:
   1. Quy trình Ghép đôi thiết bị (Nghị định 13/2023).
   2. Lệnh khẩn tức thời qua WebSocket (`LOCK_NOW`, `UNLOCK`, `ADD_TIME_15M`).
   3. Hết hạn mức, cửa sổ ân hạn 60 giây và xin thêm giờ.

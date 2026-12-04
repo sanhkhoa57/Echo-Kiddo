@@ -287,11 +287,13 @@ class NetworkDnsGuard:
             self.db.mark_snapshot_restored("NETWORK_DNS")
             return True
 
-        try:
-            import psutil
-            present_adapters = set(psutil.net_if_stats().keys())
-        except Exception:
-            present_adapters = set()
+        present_adapters: set[str] = set()
+        if system_changes_allowed():
+            try:
+                import psutil
+                present_adapters = set(psutil.net_if_stats().keys())
+            except Exception:
+                present_adapters = set()
 
         success = True
         for adapter in snapshot:
@@ -299,8 +301,12 @@ class NetworkDnsGuard:
             if not name:
                 continue
             if present_adapters and name not in present_adapters:
-                logger.info("Skipping absent/disconnected adapter '%s' during DNS restore", name)
-                continue
+                guid = adapter.get("guid")
+                v4_locked = bool(guid and LOOPBACK_V4 in _split_servers(_reg_value(_TCPIP4, guid, "NameServer")))
+                v6_locked = bool(guid and LOOPBACK_V6 in _split_servers(_reg_value(_TCPIP6, guid, "NameServer")))
+                if guid and not v4_locked and not v6_locked:
+                    logger.info("Skipping absent adapter '%s' with no active loopback DNS lock", name)
+                    continue
             is_dhcp = adapter.get("dhcp", True)
             dns_servers = [ip for ip in adapter.get("dns", []) if ip != LOOPBACK_V4]
             n = _q(name)

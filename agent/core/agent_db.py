@@ -198,6 +198,14 @@ class AgentDatabase:
                 conn.execute("ALTER TABLE daily_usage_state ADD COLUMN manual_lock_active INTEGER NOT NULL DEFAULT 0")
             if "last_server_sync_utc" not in usage_cols:
                 conn.execute("ALTER TABLE daily_usage_state ADD COLUMN last_server_sync_utc TEXT")
+            if "wall_offset_sec" not in usage_cols:
+                conn.execute("ALTER TABLE daily_usage_state ADD COLUMN wall_offset_sec REAL NOT NULL DEFAULT 0.0")
+            if "last_trusted_utc" not in usage_cols:
+                conn.execute("ALTER TABLE daily_usage_state ADD COLUMN last_trusted_utc TEXT")
+            if "last_elapsed_sec" not in usage_cols:
+                conn.execute("ALTER TABLE daily_usage_state ADD COLUMN last_elapsed_sec REAL")
+            if "last_boot_id" not in usage_cols:
+                conn.execute("ALTER TABLE daily_usage_state ADD COLUMN last_boot_id TEXT")
 
     # --- 0. Device Credentials Methods ---
     _CREDENTIAL_FIELDS = (
@@ -422,6 +430,34 @@ class AgentDatabase:
             ).fetchone()
             return dict(row) if row else None
 
+    def get_last_server_sync_fallback(self) -> str | None:
+        """Finds the best persisted server-sync timestamp, including legacy DBs whose
+        daily_usage_state rows predate the last_server_sync_utc column."""
+        with self.get_connection() as conn:
+            row = conn.execute(
+                "SELECT last_server_sync_utc FROM daily_usage_state "
+                "WHERE last_server_sync_utc IS NOT NULL AND last_server_sync_utc != '' "
+                "ORDER BY date_local DESC, last_wall_clock_utc DESC LIMIT 1;"
+            ).fetchone()
+            if row and row["last_server_sync_utc"]:
+                return str(row["last_server_sync_utc"])
+            pol = conn.execute("SELECT fetched_at_utc FROM cached_policy WHERE id = 1;").fetchone()
+            if pol and pol["fetched_at_utc"]:
+                return str(pol["fetched_at_utc"])
+            cred = conn.execute(
+                "SELECT updated_at_utc FROM device_credentials WHERE id = 1 AND device_id != '';"
+            ).fetchone()
+            if cred and cred["updated_at_utc"]:
+                return str(cred["updated_at_utc"])
+            legacy = conn.execute(
+                "SELECT last_wall_clock_utc FROM daily_usage_state "
+                "WHERE last_wall_clock_utc IS NOT NULL AND last_wall_clock_utc != '' "
+                "ORDER BY date_local DESC, last_wall_clock_utc DESC LIMIT 1;"
+            ).fetchone()
+            if legacy and legacy["last_wall_clock_utc"]:
+                return str(legacy["last_wall_clock_utc"])
+        return None
+
     def save_daily_usage(
         self,
         date_local: str,
@@ -432,14 +468,19 @@ class AgentDatabase:
         bonus_sec: int = 0,
         manual_lock_active: bool = False,
         last_server_sync_utc: str | None = None,
+        wall_offset_sec: float = 0.0,
+        last_trusted_utc: str | None = None,
+        last_elapsed_sec: float | None = None,
+        last_boot_id: str | None = None,
     ) -> None:
         wall_clock = last_wall_clock_utc or datetime.now(timezone.utc).isoformat()
         with self.get_connection() as conn:
             conn.execute("""
                 INSERT INTO daily_usage_state (
                     date_local, used_total_sec, category_used_json, last_monotonic_sec,
-                    last_wall_clock_utc, bonus_sec, manual_lock_active, last_server_sync_utc
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    last_wall_clock_utc, bonus_sec, manual_lock_active, last_server_sync_utc,
+                    wall_offset_sec, last_trusted_utc, last_elapsed_sec, last_boot_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(date_local) DO UPDATE SET
                     used_total_sec = excluded.used_total_sec,
                     category_used_json = excluded.category_used_json,
@@ -447,10 +488,15 @@ class AgentDatabase:
                     last_wall_clock_utc = excluded.last_wall_clock_utc,
                     bonus_sec = excluded.bonus_sec,
                     manual_lock_active = excluded.manual_lock_active,
-                    last_server_sync_utc = excluded.last_server_sync_utc;
+                    last_server_sync_utc = excluded.last_server_sync_utc,
+                    wall_offset_sec = excluded.wall_offset_sec,
+                    last_trusted_utc = excluded.last_trusted_utc,
+                    last_elapsed_sec = excluded.last_elapsed_sec,
+                    last_boot_id = excluded.last_boot_id;
             """, (
                 date_local, used_total_sec, category_used_json, last_monotonic_sec,
                 wall_clock, int(bonus_sec), 1 if manual_lock_active else 0, last_server_sync_utc,
+                float(wall_offset_sec), last_trusted_utc, last_elapsed_sec, last_boot_id,
             ))
 
     # --- 4. System Snapshot Methods ---
