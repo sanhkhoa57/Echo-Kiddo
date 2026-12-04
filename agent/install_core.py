@@ -8,6 +8,7 @@ test suite (OGK_TESTING=1) never changes the PC it runs on, even from an admin s
 import logging
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -258,42 +259,57 @@ def copy_payload(src: str, is_folder: bool, dest: str, on_progress: Optional[Pro
     return len(files)
 
 
+def _rmtree_force(path: str) -> None:
+    """Removes a staging/backup tree even if copied payload files carry read-only flags."""
+    def _on_rm_error(func, fpath, _exc_info):
+        try:
+            os.chmod(fpath, stat.S_IWRITE)
+            func(fpath)
+        except OSError:
+            pass
+
+    shutil.rmtree(path, onerror=_on_rm_error)
+
+
 def install_payload(src: str, is_folder: bool, dest: str,
                     on_progress: Optional[ProgressFn] = None) -> int:
     """Upgrade-safe copy. The new version goes to a sibling staging folder (ACL hardened
     before any file lands there) and is swapped in only when it is complete; a failed
-    copy leaves the installed version and its task untouched."""
+    copy or failed ACL hardening leaves the installed version and its task untouched."""
     if is_folder and os.path.normcase(os.path.abspath(src)) == os.path.normcase(os.path.abspath(dest)):
+        if system_changes_allowed() and not harden_install_dir_acl(dest):
+            raise RuntimeError("Không thiết lập được quyền bảo vệ thư mục cài đặt (ACL).")
         return copy_payload(src, is_folder, dest, on_progress)  # reinstall from itself: no-op
     staging, backup = dest + ".new", dest + ".old"
     for leftover in (staging, backup):
         if os.path.isdir(leftover) and not _is_reparse_point(leftover):
-            shutil.rmtree(leftover, ignore_errors=True)
+            _rmtree_force(leftover)
     os.makedirs(staging)
     try:
-        harden_install_dir_acl(staging)
+        if system_changes_allowed() and not harden_install_dir_acl(staging):
+            raise RuntimeError("Không thiết lập được quyền bảo vệ thư mục cài đặt (ACL).")
         count = copy_payload(src, is_folder, staging, on_progress)
         if not os.path.exists(os.path.join(staging, EXE_NAME)):
             raise RuntimeError("Bản sao mới thiếu EchoKiddo.exe.")
     except BaseException:
-        shutil.rmtree(staging, ignore_errors=True)
+        _rmtree_force(staging)
         raise
     had_old = os.path.exists(dest)
     try:
         if had_old:
             os.rename(dest, backup)
     except OSError as e:
-        shutil.rmtree(staging, ignore_errors=True)
+        _rmtree_force(staging)
         raise RuntimeError(f"Không thay được bản đang cài (tệp đang được dùng?): {e}") from e
     try:
         os.rename(staging, dest)
     except OSError as e:
         if had_old:
             os.rename(backup, dest)  # put the working version back
-        shutil.rmtree(staging, ignore_errors=True)
+        _rmtree_force(staging)
         raise RuntimeError(f"Không hoàn tất được việc thay bản cài: {e}") from e
     if had_old:
-        shutil.rmtree(backup, ignore_errors=True)
+        _rmtree_force(backup)
     return count
 
 
@@ -307,11 +323,17 @@ def harden_install_dir_acl(dest: str) -> bool:
             "/grant:r", "*S-1-5-18:(OI)(CI)F",
             "/grant:r", "*S-1-5-32-544:(OI)(CI)F",
             "/grant:r", "*S-1-5-32-545:(OI)(CI)RX", "/Q"]
-    ok = subprocess.run(base, capture_output=True, creationflags=_NO_WINDOW).returncode == 0
-    if ok and os.listdir(dest):
-        # Files left by an earlier install follow the folder's new ACL
-        subprocess.run(["icacls", os.path.join(dest, "*"), "/reset", "/T", "/Q"],
-                       capture_output=True, creationflags=_NO_WINDOW)
+    try:
+        ok = subprocess.run(base, capture_output=True, creationflags=_NO_WINDOW).returncode == 0
+        if ok and os.listdir(dest):
+            # Files left by an earlier install follow the folder's new ACL
+            ok = subprocess.run(
+                ["icacls", os.path.join(dest, "*"), "/reset", "/T", "/Q"],
+                capture_output=True, creationflags=_NO_WINDOW,
+            ).returncode == 0
+    except OSError as e:
+        logger.error("icacls failed on %s: %s", dest, e)
+        return False
     if not ok:
         logger.error("icacls failed on %s", dest)
     return ok

@@ -231,6 +231,111 @@ def authorize_pairing_change(parent: tk.Misc, saved: dict) -> bool:
         "ghép đôi mới.\n\nTiếp tục?", parent=parent)
 
 
+def run_install_sequence(
+    install_dir: str,
+    server_url: str,
+    pairing_code: str,
+    pin: str,
+    saved_server_url: str,
+    post,
+    wait_online,
+) -> None:
+    """Executes the 7-step install sequence; stops immediately before task registration or
+    agent launch if payload staging or ACL hardening fails."""
+    current = "check"
+    client = None
+    try:
+        post("step", "check", "run", "")
+        src, is_folder = core.payload_source()
+        previous_dir = core.recorded_install_dir()
+        post("step", "check", "done", "")
+
+        current = "pair"
+        if pairing_code:
+            post("step", "pair", "run", "")
+            from agent.service.win_service import pair_device
+            client = pair_device(code=pairing_code, server_url=server_url, pinned_cert_fingerprint=pin)
+            post("step", "pair", "done", "đã ghép đôi")
+        else:
+            # Re-install of a paired device: keep its identity. The URL is written only
+            # when it was really changed, because a new URL also drops the saved pin.
+            if server_url.rstrip("/") != saved_server_url.rstrip("/"):
+                from agent.core.agent_db import AgentDatabase
+                AgentDatabase().save_device_credentials(server_url=server_url)
+            post("step", "pair", "skip", "giữ ghép đôi cũ")
+
+        current = "stop"
+        post("step", "stop", "run", "")
+        stopped = core.stop_running_processes()
+        if client is not None and stopped:
+            core.commit_pairing(client)  # the old agent may have saved a token meanwhile
+        post("step", "stop", "done", f"{stopped} tiến trình" if stopped else "không có")
+
+        current = "copy"
+        post("step", "copy", "run", "")
+        if src:
+            # Staged: the running install is replaced only once the new copy is complete
+            count = core.install_payload(src, is_folder, install_dir,
+                                         on_progress=lambda r: post("partial", "copy", r))
+            post("step", "copy", "done", f"{count} tệp" if count else "đã có sẵn")
+            target_exe = os.path.join(install_dir, core.EXE_NAME)
+        else:
+            target_exe = None
+            post("step", "copy", "skip", "chế độ phát triển")
+
+        current = "register"
+        post("step", "register", "run", "")
+        if target_exe:
+            core.setup_scheduled_task(target_exe)
+            core.create_shortcuts(target_exe)
+            core.record_install(install_dir, target_exe)
+            if previous_dir and os.path.normcase(previous_dir) != os.path.normcase(install_dir):
+                core.remove_install_dir(previous_dir)  # moved with Browse: no copy left behind
+            post("step", "register", "done", "")
+        else:
+            post("step", "register", "skip", "chế độ phát triển")
+
+        current = "launch"
+        if not target_exe:
+            post("step", "launch", "skip", "")
+            post("step", "online", "skip", "")
+            post("finish", True, "Đã kiểm tra cấu hình (chế độ phát triển, không cài file).",
+                 "Hoàn tất.")
+            return
+        post("step", "launch", "run", "")
+        core.start_agent(target_exe)
+
+        seen = {"tray": False, "online": False}
+        health = wait_online(seen)
+        if not seen["tray"]:
+            if health.get("unprotected_halt"):
+                raise RuntimeError("Biểu tượng khay hệ thống không hiển thị được nên Echo Kiddo "
+                                   "đã tạm dừng bảo vệ (không chạy ẩn).")
+            post("step", "launch", "warn", "chưa xác nhận")
+        current = "online"
+        if not seen["online"]:
+            if not health.get("enrolled"):
+                post("step", "online", "warn", "chưa ghép đôi")
+            else:
+                post("step", "online", "warn", "sẽ tự thử lại")
+
+        if seen["tray"] and seen["online"]:
+            message = (f"Cài đặt thành công!\n\nĐã cài tại:\n{install_dir}\n\n"
+                       "Biểu tượng Echo Kiddo đã hiện ở khay hệ thống và thiết bị đã "
+                       "trực tuyến trên Dashboard.")
+        else:
+            message = (f"Đã cài tại:\n{install_dir}\n\n"
+                       + ("Biểu tượng Echo Kiddo đã hiện ở khay hệ thống.\n" if seen["tray"] else
+                          "Biểu tượng khay chưa xác nhận kịp; agent sẽ tiếp tục thử.\n")
+                       + ("Thiết bị chưa ghép đôi: nhập mã ghép đôi để quản lý từ Dashboard."
+                          if not health.get("enrolled") else
+                          "Chưa kết nối được Dashboard; agent tự thử lại sau vài giây."))
+        post("finish", True, message, "Hoàn tất.")
+    except Exception as exc:
+        post("step", current, "fail", "lỗi")
+        post("finish", False, str(exc), f"Lỗi: {exc}")
+
+
 # ---------------------------------------------------------------------- installer window
 INSTALL_STEPS = [
     ("check", "Kiểm tra thư mục cài đặt", 2),
@@ -650,98 +755,15 @@ def run_installer_gui(manage: bool = False) -> int:
             post("finish", False, str(exc), f"Lỗi: {exc}")
 
     def _install_worker(install_dir: str, server_url: str, pairing_code: str, pin: str) -> None:
-        current = "check"
-        client = None
-        try:
-            post("step", "check", "run", "")
-            src, is_folder = core.payload_source()
-            previous_dir = core.recorded_install_dir()
-            post("step", "check", "done", "")
-
-            current = "pair"
-            if pairing_code:
-                post("step", "pair", "run", "")
-                from agent.service.win_service import pair_device
-                client = pair_device(code=pairing_code, server_url=server_url, pinned_cert_fingerprint=pin)
-                post("step", "pair", "done", "đã ghép đôi")
-            else:
-                # Re-install of a paired device: keep its identity. The URL is written only
-                # when it was really changed, because a new URL also drops the saved pin.
-                if server_url.rstrip("/") != saved_server_url.rstrip("/"):
-                    from agent.core.agent_db import AgentDatabase
-                    AgentDatabase().save_device_credentials(server_url=server_url)
-                post("step", "pair", "skip", "giữ ghép đôi cũ")
-
-            current = "stop"
-            post("step", "stop", "run", "")
-            stopped = core.stop_running_processes()
-            if client is not None and stopped:
-                core.commit_pairing(client)  # the old agent may have saved a token meanwhile
-            post("step", "stop", "done", f"{stopped} tiến trình" if stopped else "không có")
-
-            current = "copy"
-            post("step", "copy", "run", "")
-            if src:
-                # Staged: the running install is replaced only once the new copy is complete
-                count = core.install_payload(src, is_folder, install_dir,
-                                             on_progress=lambda r: post("partial", "copy", r))
-                post("step", "copy", "done", f"{count} tệp" if count else "đã có sẵn")
-                target_exe = os.path.join(install_dir, core.EXE_NAME)
-            else:
-                target_exe = None
-                post("step", "copy", "skip", "chế độ phát triển")
-
-            current = "register"
-            post("step", "register", "run", "")
-            if target_exe:
-                core.setup_scheduled_task(target_exe)
-                core.create_shortcuts(target_exe)
-                core.record_install(install_dir, target_exe)
-                if previous_dir and os.path.normcase(previous_dir) != os.path.normcase(install_dir):
-                    core.remove_install_dir(previous_dir)  # moved with Browse: no copy left behind
-                post("step", "register", "done", "")
-            else:
-                post("step", "register", "skip", "chế độ phát triển")
-
-            current = "launch"
-            if not target_exe:
-                post("step", "launch", "skip", "")
-                post("step", "online", "skip", "")
-                post("finish", True, "Đã kiểm tra cấu hình (chế độ phát triển, không cài file).",
-                     "Hoàn tất.")
-                return
-            post("step", "launch", "run", "")
-            core.start_agent(target_exe)
-
-            seen = {"tray": False, "online": False}
-            health = _wait_online(seen)
-            if not seen["tray"]:
-                if health.get("unprotected_halt"):
-                    raise RuntimeError("Biểu tượng khay hệ thống không hiển thị được nên Echo Kiddo "
-                                       "đã tạm dừng bảo vệ (không chạy ẩn).")
-                post("step", "launch", "warn", "chưa xác nhận")
-            current = "online"
-            if not seen["online"]:
-                if not health.get("enrolled"):
-                    post("step", "online", "warn", "chưa ghép đôi")
-                else:
-                    post("step", "online", "warn", "sẽ tự thử lại")
-
-            if seen["tray"] and seen["online"]:
-                message = (f"Cài đặt thành công!\n\nĐã cài tại:\n{install_dir}\n\n"
-                           "Biểu tượng Echo Kiddo đã hiện ở khay hệ thống và thiết bị đã "
-                           "trực tuyến trên Dashboard.")
-            else:
-                message = (f"Đã cài tại:\n{install_dir}\n\n"
-                           + ("Biểu tượng Echo Kiddo đã hiện ở khay hệ thống.\n" if seen["tray"] else
-                              "Biểu tượng khay chưa xác nhận kịp; agent sẽ tiếp tục thử.\n")
-                           + ("Thiết bị chưa ghép đôi: nhập mã ghép đôi để quản lý từ Dashboard."
-                              if not health.get("enrolled") else
-                              "Chưa kết nối được Dashboard; agent tự thử lại sau vài giây."))
-            post("finish", True, message, "Hoàn tất.")
-        except Exception as exc:
-            post("step", current, "fail", "lỗi")
-            post("finish", False, str(exc), f"Lỗi: {exc}")
+        run_install_sequence(
+            install_dir=install_dir,
+            server_url=server_url,
+            pairing_code=pairing_code,
+            pin=pin,
+            saved_server_url=saved_server_url,
+            post=post,
+            wait_online=_wait_online,
+        )
 
     # ---- uninstall
     def do_uninstall() -> None:
