@@ -133,7 +133,7 @@ class BrowserPolicyGuard:
 
             try:
                 if not key_existed_before:
-                    # Remove the created policy value or subkey
+                    # Remove the created policy value and empty subkey so browser leaves managed mode
                     try:
                         with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, subkey, 0, winreg.KEY_SET_VALUE) as key:
                             try:
@@ -141,6 +141,10 @@ class BrowserPolicyGuard:
                             except FileNotFoundError:
                                 pass
                     except FileNotFoundError:
+                        pass
+                    try:
+                        winreg.DeleteKey(winreg.HKEY_LOCAL_MACHINE, subkey)
+                    except OSError:
                         pass
                 else:
                     # Restore previous values

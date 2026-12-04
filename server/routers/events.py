@@ -17,6 +17,7 @@ from server.auth.dependencies import (
     get_child_for_parent,
 )
 from server.services.command_hub import command_hub
+from server.routers.heartbeat import LIVE_USAGE
 
 router = APIRouter(tags=["Events & Privacy"])
 
@@ -44,6 +45,8 @@ def ingest_events_batch(
             duplicate_count += 1
             continue
 
+        # Deduplicate within the same batch as well as against DB rows
+        existing_keys.add(item.idempotency_key)
         # Force device_id and child_id to match authenticated device context (prevent spoofing)
         event_model = Event(
             idempotency_key=item.idempotency_key,
@@ -96,9 +99,10 @@ async def purge_child_events(
     db.add(audit)
     db.commit()
 
-    # 3. Push PURGE_DATA command to all devices registered for this child
+    # 3. Clear cached LIVE_USAGE and push PURGE_DATA command to all devices registered for this child
     devices = db.query(Device).filter(Device.child_id == child.id, Device.token_revoked == 0).all()
     for dev in devices:
+        LIVE_USAGE.pop(dev.id, None)
         await command_hub.send_command(
             device_id=dev.id,
             command="PURGE_DATA",

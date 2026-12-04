@@ -4,6 +4,7 @@ matches against Blocklist/Allowlist and category quotas, and terminates violatin
 """
 import os
 import sys
+import time
 import hashlib
 import logging
 from collections import OrderedDict
@@ -27,17 +28,27 @@ WHITELISTED_SYSTEM_EXES = {
 }
 # Our own binary's name: spared by name only when its path cannot be checked
 OWN_EXE_NAMES = {"echokiddo.exe"}
+_PYTHON_DEV_NAMES = {"python.exe", "pythonw.exe", "py.exe"}
 
 
 def spared_by_name(proc_name: str, exe_path: str) -> bool:
-    """System exes are spared by name. EchoKiddo.exe too, except when the packaged agent can
-    see the path and it is not its own binary: a game renamed to EchoKiddo.exe must not
-    escape a lock (the real agent and tray are spared by full path in is_own_process)."""
+    """System exes are spared only when they actually live in a protected Windows folder
+    (or when their path cannot be read because they run as SYSTEM). A game or interpreter
+    copied/renamed into a user folder as svchost.exe or python.exe must NOT escape."""
     if proc_name not in WHITELISTED_SYSTEM_EXES:
         return False
-    if proc_name in OWN_EXE_NAMES and exe_path and getattr(sys, "frozen", False):
-        return False
-    return True
+    if not exe_path:
+        return True
+    if proc_name in OWN_EXE_NAMES:
+        if getattr(sys, "frozen", False):
+            return False
+        return True
+    if proc_name in _PYTHON_DEV_NAMES:
+        # Only spare the exact interpreter running the agent in non-frozen dev mode
+        return (not getattr(sys, "frozen", False)) and (
+            os.path.normcase(exe_path) == os.path.normcase(sys.executable)
+        )
+    return is_windows_component(exe_path)
 
 
 LOCK_BLOCK_REASON = "Screen time lock active (outside allowed schedule or daily quota reached)"
@@ -251,12 +262,14 @@ class AppController:
         rule_by_orig_name: Dict[str, Dict[str, Any]] = {}
 
         for rule in app_rules:
-            if rule.get("exe_name"):
-                rule_by_exe[rule["exe_name"].lower()] = rule
-            if rule.get("sha256"):
+            has_sha = bool(rule.get("sha256"))
+            if has_sha:
                 rule_by_sha256[rule["sha256"].lower()] = rule
             if rule.get("original_filename"):
                 rule_by_orig_name[rule["original_filename"].lower()] = rule
+            # Rules pinned to a SHA-256 must match by hash, not fall back to filename for another binary
+            if rule.get("exe_name") and not has_sha:
+                rule_by_exe[rule["exe_name"].lower()] = rule
 
         own_pid = os.getpid()
         terminated: List[psutil.Process] = []
@@ -397,3 +410,95 @@ class AppController:
                 proc.kill()
             except psutil.Error:
                 pass
+
+
+# Shell / lock-screen processes excluded from foreground app usage reporting (F3)
+IGNORED_FOREGROUND_EXES = {
+    "system", "idle", "dwm.exe", "explorer.exe", "lockapp.exe", "logonui.exe",
+    "searchhost.exe", "searchapp.exe", "shellexperiencehost.exe",
+    "startmenuexperiencehost.exe", "textinputhost.exe", "applicationframehost.exe",
+    "taskhostw.exe", "sihost.exe", "ctfmon.exe", "ogk_service.exe", "ogk_tray.exe",
+    "echokiddo.exe",
+}
+
+
+class AppUsageTracker:
+    """Tracks foreground application usage and emits strict 7-field app_start/app_stop events (FR-F3-01).
+
+    Emits:
+      - `app_start` (duration_sec=0) when the child focuses an application.
+      - `app_stop` (duration_sec=elapsed) when switching apps, becoming idle/locked,
+        shutting down, or every `flush_interval_sec` (default 60s) during continuous use
+        so Dashboard reports stay fresh without double counting.
+    """
+
+    def __init__(self, event_buffer=None, flush_interval_sec: float = 60.0):
+        self.event_buffer = event_buffer
+        self.flush_interval_sec = max(5.0, float(flush_interval_sec))
+        self.current_app: Optional[str] = None
+        self._segment_start_mono: Optional[float] = None
+        self._last_policy_id: str = "1"
+
+    def _emit(self, event_type: str, subject: str, policy_id: str, duration_sec: int = 0) -> None:
+        if not self.event_buffer or not subject:
+            return
+        try:
+            self.event_buffer.record_event(
+                event_type=event_type,
+                subject=subject,
+                policy_id=str(policy_id or "1"),
+                duration_sec=max(0, int(duration_sec)),
+            )
+        except Exception as e:
+            logger.debug("Could not record %s event for %s: %s", event_type, subject, e)
+
+    @staticmethod
+    def _clean_app_name(raw_name: Optional[str]) -> Optional[str]:
+        if not raw_name or not isinstance(raw_name, str):
+            return None
+        base = os.path.basename(raw_name.strip()).lower()
+        if not base or base in IGNORED_FOREGROUND_EXES:
+            return None
+        return base
+
+    def update(
+        self,
+        foreground_app: Optional[str],
+        is_active: bool = True,
+        policy_id: str = "1",
+        now_mono: Optional[float] = None,
+    ) -> None:
+        """Advances active foreground session tracking."""
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        target_app = self._clean_app_name(foreground_app) if is_active else None
+
+        if target_app != self.current_app:
+            if self.current_app is not None and self._segment_start_mono is not None:
+                elapsed = int(round(max(0.0, now - self._segment_start_mono)))
+                if elapsed >= 1:
+                    self._emit("app_stop", self.current_app, self._last_policy_id, duration_sec=elapsed)
+
+            self.current_app = target_app
+            self._segment_start_mono = now if target_app is not None else None
+            self._last_policy_id = str(policy_id or "1")
+            if target_app is not None:
+                self._emit("app_start", target_app, self._last_policy_id, duration_sec=0)
+            return
+
+        # Same foreground app remains active: periodically flush elapsed chunk
+        if self.current_app is not None and self._segment_start_mono is not None:
+            elapsed_float = max(0.0, now - self._segment_start_mono)
+            if elapsed_float >= self.flush_interval_sec:
+                elapsed = int(round(elapsed_float))
+                self._last_policy_id = str(policy_id or self._last_policy_id)
+                self._emit("app_stop", self.current_app, self._last_policy_id, duration_sec=elapsed)
+                self._segment_start_mono = now
+
+    def flush(self, policy_id: Optional[str] = None, now_mono: Optional[float] = None) -> None:
+        """Closes and persists any open foreground app segment."""
+        self.update(
+            None,
+            is_active=False,
+            policy_id=policy_id or self._last_policy_id,
+            now_mono=now_mono,
+        )

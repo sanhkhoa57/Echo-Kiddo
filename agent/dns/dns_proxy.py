@@ -93,15 +93,15 @@ class DnsTtlCache:
         key = (qname.lower().rstrip("."), qtype)
         if key in self._cache:
             expire_at, data = self._cache[key]
-            if time.time() < expire_at:
+            if time.monotonic() < expire_at:
                 return data
             else:
                 del self._cache[key]
         return None
 
     def put(self, qname: str, qtype: int, data: bytes, ttl: int = 60) -> None:
+        now = time.monotonic()
         if len(self._cache) >= self.maxsize:
-            now = time.time()
             expired = [k for k, (exp, _) in self._cache.items() if exp <= now]
             if expired:
                 for k in expired:
@@ -109,7 +109,7 @@ class DnsTtlCache:
             else:
                 self._cache.pop(next(iter(self._cache)))
 
-        expire_at = time.time() + max(5, ttl)
+        expire_at = now + max(5, ttl)
         self._cache[(qname.lower().rstrip("."), qtype)] = (expire_at, data)
 
     def clear(self) -> None:

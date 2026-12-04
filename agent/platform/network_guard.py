@@ -252,9 +252,9 @@ class NetworkDnsGuard:
             if _skip_adapter(name):
                 continue
             dns_list = adapter.get("dns", [])
-            v4_bad = adapter.get("dhcp", True) or not dns_list or dns_list[0] != LOOPBACK_V4
+            v4_bad = adapter.get("dhcp", True) or dns_list != [LOOPBACK_V4]
             v6_static = adapter.get("dns6_static", [])
-            v6_bad = self.lock_ipv6 and (not v6_static or v6_static[0] != LOOPBACK_V6)
+            v6_bad = self.lock_ipv6 and v6_static != [LOOPBACK_V6]
             if v4_bad or v6_bad:
                 logger.warning("DNS tampering detected on '%s'! Current: %s / %s. Re-locking.",
                                name, dns_list, v6_static)
@@ -287,10 +287,19 @@ class NetworkDnsGuard:
             self.db.mark_snapshot_restored("NETWORK_DNS")
             return True
 
+        try:
+            import psutil
+            present_adapters = set(psutil.net_if_stats().keys())
+        except Exception:
+            present_adapters = set()
+
         success = True
         for adapter in snapshot:
             name = adapter.get("name")
             if not name:
+                continue
+            if present_adapters and name not in present_adapters:
+                logger.info("Skipping absent/disconnected adapter '%s' during DNS restore", name)
                 continue
             is_dhcp = adapter.get("dhcp", True)
             dns_servers = [ip for ip in adapter.get("dns", []) if ip != LOOPBACK_V4]

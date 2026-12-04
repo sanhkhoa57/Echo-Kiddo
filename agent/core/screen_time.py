@@ -12,6 +12,7 @@ from ctypes import wintypes
 import time
 import json
 import logging
+import threading
 from datetime import datetime, timezone, date, timedelta
 from typing import Optional, Dict, Any, Tuple, Iterable
 
@@ -59,12 +60,10 @@ def get_system_idle_seconds() -> float:
             lii = LASTINPUTINFO()
             lii.cbSize = ctypes.sizeof(LASTINPUTINFO)
             if user32.GetLastInputInfo(ctypes.byref(lii)):
-                current_tick = kernel32.GetTickCount()
-                last_input_tick = lii.dwTime
-                if current_tick < last_input_tick:
-                    diff = (0xFFFFFFFF - last_input_tick) + current_tick
-                else:
-                    diff = current_tick - last_input_tick
+                kernel32.GetTickCount.restype = wintypes.DWORD
+                current_tick = int(kernel32.GetTickCount()) & 0xFFFFFFFF
+                last_input_tick = int(lii.dwTime) & 0xFFFFFFFF
+                diff = (current_tick - last_input_tick) & 0xFFFFFFFF
                 return max(0.0, diff / 1000.0)
         except Exception as e:
             logger.debug("GetLastInputInfo failed: %s", e)
@@ -75,6 +74,7 @@ class ScreenTimeManager:
     """Manages active screen time, schedule matrix evaluation, and anti-tampering logic."""
 
     def __init__(self, db=None, mock_idle_fn=None):
+        self._lock = threading.RLock()
         self.db = db
         self.mock_idle_fn = mock_idle_fn
 
@@ -153,12 +153,49 @@ class ScreenTimeManager:
                 "(trusted offset now %+.0fs).", jump, self.wall_offset_sec)
 
     def _load_state_from_db(self) -> None:
-        """Loads today's accumulated usage from agent.db."""
+        """Loads persisted usage, manual lock, bonus time, and server sync watermark from agent.db.
+        Also checks the latest persisted row to resist cross-reboot clock rollbacks."""
         today = date.today().isoformat()
         self.current_date_str = today
         row = self.db.get_daily_usage(today)
+        latest = self.db.get_latest_daily_usage() if hasattr(self.db, "get_latest_daily_usage") else row
+
+        if latest:
+            # Always restore persistent server sync watermark & manual lock across reboots
+            if latest.get("last_server_sync_utc"):
+                self.last_server_sync_utc = latest["last_server_sync_utc"]
+            if latest.get("manual_lock_active"):
+                self.manual_lock_active = True
+
+            latest_date = latest.get("date_local", today)
+            latest_wall = latest.get("last_wall_clock_utc")
+            clock_wound_back = False
+            if latest_date > today:
+                clock_wound_back = True
+            elif latest_wall:
+                try:
+                    last_dt = datetime.fromisoformat(latest_wall.replace("Z", "+00:00"))
+                    if datetime.now(timezone.utc) < last_dt - timedelta(seconds=CLOCK_JUMP_THRESHOLD_SEC):
+                        clock_wound_back = True
+                except Exception:
+                    pass
+
+            if clock_wound_back:
+                logger.warning(
+                    "Cross-reboot clock rollback detected (latest=%s, today=%s). Keeping latest usage state.",
+                    latest_date, today,
+                )
+                self._flag_tamper()
+                row = latest
+                self.current_date_str = latest_date
+
         if row:
             self.used_total_sec = row.get("used_total_sec", 0)
+            self.bonus_sec = int(row.get("bonus_sec", 0) or 0)
+            if row.get("manual_lock_active"):
+                self.manual_lock_active = True
+            if row.get("last_server_sync_utc"):
+                self.last_server_sync_utc = row["last_server_sync_utc"]
             cat_json = row.get("category_used_json", "{}")
             try:
                 self.category_used_sec = json.loads(cat_json) if isinstance(cat_json, str) else cat_json
@@ -175,6 +212,9 @@ class ScreenTimeManager:
                 category_used_json=json.dumps(self.category_used_sec),
                 last_monotonic_sec=self.last_monotonic,
                 last_wall_clock_utc=self.last_wall_clock_utc,
+                bonus_sec=self.bonus_sec,
+                manual_lock_active=self.manual_lock_active,
+                last_server_sync_utc=self.last_server_sync_utc,
             )
 
     def _check_day_rollover(self) -> None:
@@ -237,22 +277,27 @@ class ScreenTimeManager:
 
     def record_server_sync(self, server_utc_iso: Optional[str] = None) -> None:
         """Records timestamp of successful server synchronization (heartbeat/policy)."""
-        self.last_server_sync_utc = server_utc_iso or datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            self.last_server_sync_utc = server_utc_iso or datetime.now(timezone.utc).isoformat()
+            self._persist_state_to_db()
 
     def is_graded_fail_open(self) -> bool:
         """
         Evaluates ADR-01: Graded Fail-Open after N = 7 days of lost connection.
-        If offline for > 7 days (604,800s), does not lock machine completely,
-        allowing educational tools while maintaining DNS & app blocklist.
+        Uses trusted (wall_offset_sec-corrected) UTC time so advancing the PC clock
+        forward by 7+ days cannot bypass screen-time or schedule locks.
         """
-        if not self.last_server_sync_utc:
-            return False
-        try:
-            last_sync_dt = datetime.fromisoformat(self.last_server_sync_utc.replace("Z", "+00:00"))
-            offline_duration = (datetime.now(timezone.utc) - last_sync_dt).total_seconds()
-            return offline_duration >= 7 * 86400  # 7 days
-        except Exception:
-            return False
+        with self._lock:
+            if not self.last_server_sync_utc:
+                return False
+            try:
+                self._detect_wall_clock_jump()
+                last_sync_dt = datetime.fromisoformat(self.last_server_sync_utc.replace("Z", "+00:00"))
+                trusted_utc = datetime.now(timezone.utc) - timedelta(seconds=self.wall_offset_sec)
+                offline_duration = (trusted_utc - last_sync_dt).total_seconds()
+                return offline_duration >= 7 * 86400  # 7 days
+            except Exception:
+                return False
 
     def tick(self, active_category: Optional[str] = None,
              active_categories: Optional[Iterable[str]] = None) -> None:
@@ -260,53 +305,56 @@ class ScreenTimeManager:
         Advances the screen-time engine by the delta since last tick (M6, FR-F1-03).
         Enforces 3-layer anti-tampering:
         1. time.monotonic() delta
-        2. SQLite last_wall_clock_utc rollback check
+        2. SQLite last_wall_clock_utc monotonic high-water rollback check
         3. Idle > 300s pause and Session Lock pause
-
-        `active_categories` are the app categories with a running program in this tick;
-        each one gets its own counter (e.g. the gaming budget runs beside the daily total).
         """
-        self._check_day_rollover()
+        with self._lock:
+            self._check_day_rollover()
 
-        now_mono = time.monotonic()
-        delta_t = now_mono - self.last_monotonic
-        self.last_monotonic = now_mono
+            now_mono = time.monotonic()
+            delta_t = now_mono - self.last_monotonic
+            self.last_monotonic = now_mono
 
-        now_utc = datetime.now(timezone.utc).isoformat()
-
-        # Layer 2 check: detect backwards wall clock change
-        try:
-            last_dt = datetime.fromisoformat(self.last_wall_clock_utc.replace("Z", "+00:00"))
             curr_dt = datetime.now(timezone.utc)
-            if curr_dt < last_dt - timedelta(seconds=CLOCK_JUMP_THRESHOLD_SEC):
-                self._flag_tamper()
-                logger.warning("Wall clock backwards jump detected! Last: %s, Current: %s", self.last_wall_clock_utc, now_utc)
-        except Exception:
-            pass
+            now_utc = curr_dt.isoformat()
 
-        self.last_wall_clock_utc = now_utc
+            # Layer 2 check: detect backwards wall clock change and NEVER lower the watermark
+            advance_watermark = True
+            try:
+                last_dt = datetime.fromisoformat(self.last_wall_clock_utc.replace("Z", "+00:00"))
+                if curr_dt < last_dt - timedelta(seconds=CLOCK_JUMP_THRESHOLD_SEC):
+                    self._flag_tamper()
+                    advance_watermark = False
+                    logger.warning("Wall clock backwards jump detected! Last: %s, Current: %s", self.last_wall_clock_utc, now_utc)
+                elif curr_dt < last_dt:
+                    advance_watermark = False
+            except Exception:
+                pass
 
-        # If parent pause is active, do not accumulate quota
-        if self.is_parent_paused():
-            return
+            if advance_watermark:
+                self.last_wall_clock_utc = now_utc
 
-        # If locked manually or via session lock, do not accumulate
-        if self.is_session_locked or self.manual_lock_active:
-            return
+            # If parent pause is active, do not accumulate quota
+            if self.is_parent_paused():
+                return
 
-        idle_sec = self.get_idle_seconds()
-        # Count only if active interaction within 5 minutes and reasonable step
-        if 0 < delta_t <= 10.0 and idle_sec <= 300.0:
-            add_sec = int(round(delta_t))
-            if add_sec > 0:
-                self.used_total_sec += add_sec
-                cats = set(active_categories or ())
-                if active_category:
-                    cats.add(active_category)
-                for cat in cats:
-                    self.category_used_sec[cat] = self.category_used_sec.get(cat, 0) + add_sec
+            # If locked manually or via session lock, do not accumulate
+            if self.is_session_locked or self.manual_lock_active:
+                return
 
-        self._persist_state_to_db()
+            idle_sec = self.get_idle_seconds()
+            # Count only if active interaction within 5 minutes and reasonable step
+            if 0 < delta_t <= 10.0 and idle_sec <= 300.0:
+                add_sec = int(round(delta_t))
+                if add_sec > 0:
+                    self.used_total_sec += add_sec
+                    cats = set(active_categories or ())
+                    if active_category:
+                        cats.add(active_category)
+                    for cat in cats:
+                        self.category_used_sec[cat] = self.category_used_sec.get(cat, 0) + add_sec
+
+            self._persist_state_to_db()
 
     def is_parent_paused(self) -> bool:
         """Returns True if parent pause (2h) is active."""
@@ -323,16 +371,21 @@ class ScreenTimeManager:
 
     def add_bonus_time(self, seconds: int) -> None:
         """Adds bonus screen time for tasks or parental reward."""
-        self.bonus_sec += max(0, seconds)
-        logger.info("Added %d seconds bonus time. Total bonus: %d", seconds, self.bonus_sec)
+        with self._lock:
+            self.bonus_sec += max(0, seconds)
+            self._persist_state_to_db()
+            logger.info("Added %d seconds bonus time. Total bonus: %d", seconds, self.bonus_sec)
 
     def set_session_lock(self, locked: bool) -> None:
         """Called when WTS_SESSION_LOCK or WTS_SESSION_UNLOCK is received."""
-        self.is_session_locked = locked
+        with self._lock:
+            self.is_session_locked = locked
 
     def set_manual_lock(self, locked: bool) -> None:
-        """Called on LOCK_NOW / UNLOCK commands."""
-        self.manual_lock_active = locked
+        """Called on LOCK_NOW / UNLOCK commands; persisted across restarts."""
+        with self._lock:
+            self.manual_lock_active = locked
+            self._persist_state_to_db()
 
     @staticmethod
     def is_slot_allowed_by_matrix(schedule_matrix: str, check_dt: Optional[datetime] = None) -> bool:

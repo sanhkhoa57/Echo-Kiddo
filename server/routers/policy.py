@@ -1,4 +1,5 @@
 """Policy Router (/api/v1/policy)."""
+import asyncio
 from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.orm import Session
@@ -8,6 +9,7 @@ from server.models.user import User
 from server.models.device import Device
 from server.models.policy import Policy
 from server.schemas.policy import PolicyUpdate, PolicyResponse
+from server.auth.security import get_password_hash
 from server.auth.dependencies import (
     get_current_device,
     require_parent,
@@ -62,10 +64,15 @@ async def update_child_policy(
     child = get_child_for_parent(child_id, db, current_user)
     client_ip = request.client.host if request.client else "127.0.0.1"
 
+    update_data = {k: getattr(payload, k) for k in payload.model_fields_set}
+    if update_data.get("offline_pin"):
+        # Argon2id (64 MiB, 3 passes) must run off the asyncio loop so WebSockets/HTTP stay responsive
+        update_data["offline_pin_hash"] = await asyncio.to_thread(get_password_hash, update_data.pop("offline_pin"))
+
     updated = update_policy_for_child(
         child_id=child.id,
         # Only the top-level fields the parent sent; nested rules keep their full shape
-        update_data={k: getattr(payload, k) for k in payload.model_fields_set},
+        update_data=update_data,
         actor_id=current_user.id,
         actor_role=current_user.role,
         ip_address=client_ip,

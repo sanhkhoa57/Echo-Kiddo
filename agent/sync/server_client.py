@@ -83,6 +83,9 @@ class AgentServerClient:
         self._tasks: set = set()
         # Command ids already executed (pending commands are re-delivered by heartbeat)
         self._executed_command_ids: deque = deque(maxlen=512)
+        self._pending_http_acks: set[str] = set()
+        self._client_lock: Optional[asyncio.Lock] = None
+        self._refresh_lock: Optional[asyncio.Lock] = None
 
         # Pairing identity survives restarts: fill anything not passed in from agent.db
         self.load_saved_credentials()
@@ -113,7 +116,12 @@ class AgentServerClient:
             logger.debug("Could not read device credentials: %s", e)
             creds = None
         if isinstance(creds, dict):
-            if self.server_url == creds.get("server_url"):
+            saved_url = (creds.get("server_url") or "").rstrip("/")
+            if not self.device_id and saved_url and saved_url != self.server_url:
+                # Re-paired to a different server while running: switch URL and reset pin
+                self.server_url = saved_url
+                self.pinned_cert_fingerprint = creds.get("pinned_cert_fingerprint") or None
+            elif self.server_url == saved_url:
                 self.pinned_cert_fingerprint = self.pinned_cert_fingerprint or creds.get("pinned_cert_fingerprint")
             self.device_id = self.device_id or creds.get("device_id") or ""
             self.child_id = self.child_id or creds.get("child_id") or ""
@@ -262,12 +270,17 @@ class AgentServerClient:
         """Returns shared or new async httpx client supporting custom CA/cert pinning."""
         if self._http_client is not None and not self._http_client.is_closed:
             return self._http_client
-        # A new connection pool is only created after the pinned certificate is confirmed
-        pinned_der = await self.enforce_certificate_pin()
-        ssl_ctx = self._build_ssl_context(pinned_der=pinned_der)
-        verify: Any = ssl_ctx if ssl_ctx is not None else True
-        self._http_client = httpx.AsyncClient(timeout=10.0, verify=verify)
-        return self._http_client
+        if self._client_lock is None:
+            self._client_lock = asyncio.Lock()
+        async with self._client_lock:
+            if self._http_client is not None and not self._http_client.is_closed:
+                return self._http_client
+            # A new connection pool is only created after the pinned certificate is confirmed
+            pinned_der = await self.enforce_certificate_pin()
+            ssl_ctx = self._build_ssl_context(pinned_der=pinned_der)
+            verify: Any = ssl_ctx if ssl_ctx is not None else True
+            self._http_client = httpx.AsyncClient(timeout=10.0, verify=verify)
+            return self._http_client
 
     async def enroll(
         self,
@@ -327,29 +340,35 @@ class AgentServerClient:
         return data
 
     async def refresh_access_token(self) -> bool:
-        """Refreshes expired access_token using refresh_token."""
+        """Refreshes expired access_token using refresh_token (serialized to prevent races)."""
         if not self.refresh_token:
             return False
+        if self._refresh_lock is None:
+            self._refresh_lock = asyncio.Lock()
 
-        client = await self.get_http_client()
-        url = f"{self.server_url}/api/v1/auth/device/refresh"
-        try:
-            # Server DeviceRefreshRequest accepts only `refresh_token`
-            resp = await client.post(url, json={"refresh_token": self.refresh_token})
-            if resp.status_code == 200:
-                data = resp.json()
-                self.access_token = data["access_token"]
-                self._persist_credentials()
-                logger.debug("Access token refreshed successfully.")
-                return True
-            elif self._check_revoked(resp):
+        token_before = self.access_token
+        async with self._refresh_lock:
+            if self.access_token and self.access_token != token_before:
+                return True  # Another task already refreshed the token
+            client = await self.get_http_client()
+            url = f"{self.server_url}/api/v1/auth/device/refresh"
+            try:
+                # Server DeviceRefreshRequest accepts only `refresh_token`
+                resp = await client.post(url, json={"refresh_token": self.refresh_token})
+                if resp.status_code == 200:
+                    data = resp.json()
+                    self.access_token = data["access_token"]
+                    self._persist_credentials()
+                    logger.debug("Access token refreshed successfully.")
+                    return True
+                elif self._check_revoked(resp):
+                    return False
+                else:
+                    logger.warning("Token refresh rejected: %s", resp.text)
+                    return False
+            except Exception as e:
+                logger.error("Token refresh network error: %s", e)
                 return False
-            else:
-                logger.warning("Token refresh rejected: %s", resp.text)
-                return False
-        except Exception as e:
-            logger.error("Token refresh network error: %s", e)
-            return False
 
     async def send_heartbeat(self) -> Dict[str, Any]:
         """
@@ -364,12 +383,15 @@ class AgentServerClient:
 
         # Must match server HeartbeatRequest exactly (extra="forbid"); the device identity
         # comes from the Bearer token, not from the body.
-        payload = {
+        acked_to_send = list(self._pending_http_acks)
+        payload: Dict[str, Any] = {
             "used_sec": max(0, int(used_sec)),
             "local_utc": datetime.now(timezone.utc).isoformat(),
             "monotonic_sec": max(0.0, float(mono_sec)),
             "policy_version": max(0, int(self.current_policy_version)),
         }
+        if acked_to_send:
+            payload["acked_command_ids"] = acked_to_send[:200]
         headers = {"Authorization": f"Bearer {self.access_token}"}
 
         resp = await client.post(url, json=payload, headers=headers)
@@ -384,6 +406,10 @@ class AgentServerClient:
         if resp.status_code != 200:
             raise RuntimeError(f"Heartbeat failed ({resp.status_code}): {resp.text}")
 
+        # Server accepted our heartbeat, so these ACKs have been delivered
+        if acked_to_send:
+            self._pending_http_acks.difference_update(acked_to_send)
+
         data = resp.json()
         server_utc = data.get("server_utc")
         if server_utc and self.screen_time_mgr:
@@ -395,10 +421,13 @@ class AgentServerClient:
             logger.info("Newer policy version detected (%d > %d). Syncing policy.", latest_ver, self.current_policy_version)
             await self.fetch_and_apply_policy()
 
-        # Execute any pending commands
+        # Execute any pending commands and queue HTTP ACKs for the next heartbeat
         pending_cmds = data.get("pending_commands", [])
         for cmd in pending_cmds:
             await self.handle_command_envelope(cmd)
+            cid = cmd.get("command_id") if isinstance(cmd, dict) else None
+            if cid and self.verify_command_signature(cmd):
+                self._pending_http_acks.add(cid)
 
         return data
 
@@ -489,6 +518,20 @@ class AgentServerClient:
             logger.error("Policy rejected! Reason: issued for a different child profile")
             return False
 
+        # Reject policy version downgrade for the same active child profile
+        incoming_ver = policy.get("version")
+        if (
+            self.active_policy
+            and isinstance(incoming_ver, int)
+            and incoming_ver < self.current_policy_version
+            and (not is_server_format(policy) or policy.get("child_id") == self.active_policy.get("child_id"))
+        ):
+            logger.warning(
+                "Policy downgrade rejected! Incoming v%d < active v%d",
+                incoming_ver, self.current_policy_version,
+            )
+            return False
+
         # Runtime copy with decoded helper keys (app_rules, domain_rules, category_quotas,
         # category_budgets, schedule_matrix, ...) derived from the signed fields only
         self.active_policy = decode_policy(policy)
@@ -549,10 +592,15 @@ class AgentServerClient:
                     self.screen_time_mgr.cancel_parent_pause()
                 self.screen_time_mgr.set_manual_lock(True)
             if self.app_controller:
-                self.app_controller.scan_and_enforce(
-                    app_rules=self.active_policy.get("app_rules", []),
-                    is_locked=True,
-                    policy_id=str(self.current_policy_version)
+                # Offload blocking process scan & 1s wait_procs off the DNS asyncio event loop
+                loop = asyncio.get_running_loop()
+                await loop.run_in_executor(
+                    None,
+                    lambda: self.app_controller.scan_and_enforce(
+                        app_rules=self.active_policy.get("app_rules", []),
+                        is_locked=True,
+                        policy_id=str(self.current_policy_version),
+                    ),
                 )
             if self.on_lock_now_callback:
                 try:

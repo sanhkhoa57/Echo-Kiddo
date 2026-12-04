@@ -119,6 +119,9 @@ class SuffixTrie:
             if label not in curr.children:
                 curr.children[label] = SuffixTrieNode()
             curr = curr.children[label]
+        # Preserve strict Allowlist > Blocklist precedence on the same node
+        if curr.is_terminal and curr.rule and curr.rule.get("action") == "allow" and rule.get("action") == "block":
+            return
         curr.is_terminal = True
         curr.rule = rule
 
@@ -217,16 +220,10 @@ class DomainPolicyEngine:
         Evaluates a queried domain name.
         Precedence order:
             1. DoH Canary (use-application-dns.net) -> DOH_CANARY (NXDOMAIN)
-            2. DoH Endpoints (dns.google, cloudflare-dns.com...) -> BLOCK (NXDOMAIN)
-            3. SafeSearch CNAME mapping (if enabled)
-            4. Exact Allowlist (HashSet O(1)) -> ALLOW (Allowlist > Blocklist)
-            5. Exact Blocklist (HashSet O(1)) -> BLOCK
-            6. Suffix Trie (O(k)) matching:
-               - If explicit rule action is 'allow' -> ALLOW
-               - If explicit rule action is 'block' -> BLOCK
-               - If category is blocked -> BLOCK
-               - Otherwise -> ALLOW
-            7. Default fallback by category 'unclassified'
+            2. DoH Endpoints (dns.google, cloudflare-dns.com...) -> DOH_CANARY (NXDOMAIN)
+            3. Allow/Block policy resolution (Allowlist > Blocklist > Suffix Trie > Category)
+               - Blocked domains ALWAYS return BLOCK (even if listed in SAFESEARCH_MAP)
+            4. SafeSearch CNAME mapping (if enabled and the domain is allowed)
 
         Returns:
             (action, reason, target)
@@ -241,42 +238,50 @@ class DomainPolicyEngine:
         if norm_name in POPULAR_DOH_ENDPOINTS:
             return ACTION_DOH_CANARY, "DoH endpoint blocked", None
 
-        # 3. Check SafeSearch mappings (if enabled)
+        # 3. Resolve allow/block decision first so explicit blocks beat SafeSearch redirects
+        decision_action = ACTION_ALLOW
+        decision_reason = "Allowed by default"
+
+        # 3a. Strict Precedence: Exact Allowlist (HashSet O(1)) beats block rules
+        if norm_name in self.exact_allow:
+            decision_action = ACTION_ALLOW
+            decision_reason = "Domain explicitly allowed by exact match rule"
+        # 3b. Exact Blocklist (HashSet O(1))
+        elif norm_name in self.exact_block:
+            decision_action = ACTION_BLOCK
+            decision_reason = "Domain explicitly blocked by exact match rule"
+        else:
+            # 3c. Suffix Trie matching (O(k)) for domain and subdomains
+            matched_rule = self.trie.find_rule(norm_name)
+            if matched_rule:
+                rule_action = matched_rule.get("action", "allow")
+                category = matched_rule.get("category", "unclassified")
+
+                # Explicit allow rule in Trie beats category block
+                if rule_action == "allow":
+                    decision_action = ACTION_ALLOW
+                    decision_reason = f"Domain allowed by rule (Category: {category})"
+                elif rule_action == "block":
+                    decision_action = ACTION_BLOCK
+                    decision_reason = f"Domain blocked by rule (Category: {category})"
+                elif self.category_actions.get(category, "allow") == "block":
+                    decision_action = ACTION_BLOCK
+                    decision_reason = f"Category '{category}' is blocked"
+                else:
+                    decision_action = ACTION_ALLOW
+                    decision_reason = f"Domain allowed (Category: {category})"
+            else:
+                # 3d. Default fallback: check unclassified category
+                if self.category_actions.get("unclassified", "allow") == "block":
+                    decision_action = ACTION_BLOCK
+                    decision_reason = "Unclassified domains are blocked"
+
+        if decision_action == ACTION_BLOCK:
+            return ACTION_BLOCK, decision_reason, None
+
+        # 4. SafeSearch CNAME mapping applies to allowed search/video domains
         if self.safesearch_enabled and norm_name in SAFESEARCH_MAP:
             target_cname = SAFESEARCH_MAP[norm_name]
             return ACTION_SAFESEARCH, f"Enforcing SafeSearch via {target_cname}", target_cname
 
-        # 4. Strict Precedence: Exact Allowlist (HashSet O(1)) beats everything
-        if norm_name in self.exact_allow:
-            return ACTION_ALLOW, "Domain explicitly allowed by exact match rule", None
-
-        # 5. Exact Blocklist (HashSet O(1))
-        if norm_name in self.exact_block:
-            return ACTION_BLOCK, "Domain explicitly blocked by exact match rule", None
-
-        # 6. Suffix Trie matching (O(k)) for domain and subdomains
-        matched_rule = self.trie.find_rule(norm_name)
-        if matched_rule:
-            rule_action = matched_rule.get("action", "allow")
-            category = matched_rule.get("category", "unclassified")
-
-            # Explicit allow rule in Trie beats category block
-            if rule_action == "allow":
-                return ACTION_ALLOW, f"Domain allowed by rule (Category: {category})", None
-
-            if rule_action == "block":
-                return ACTION_BLOCK, f"Domain blocked by rule (Category: {category})", None
-
-            # Category-based action
-            cat_action = self.category_actions.get(category, "allow")
-            if cat_action == "block":
-                return ACTION_BLOCK, f"Category '{category}' is blocked", None
-
-            return ACTION_ALLOW, f"Domain allowed (Category: {category})", None
-
-        # 7. Default fallback: check unclassified category
-        default_cat_action = self.category_actions.get("unclassified", "allow")
-        if default_cat_action == "block":
-            return ACTION_BLOCK, "Unclassified domains are blocked", None
-
-        return ACTION_ALLOW, "Allowed by default", None
+        return ACTION_ALLOW, decision_reason, None

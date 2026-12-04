@@ -453,10 +453,11 @@
       });
       const minutes = el("input", { type: "number", class: "input input-num", min: "1", max: "1440", step: "5", inputmode: "numeric", value: current > 0 ? current : 45, "aria-label": "Số phút cho nhóm " + CATEGORIES[key], hidden: mode !== "limited" });
       const apply = () => {
-        minutes.hidden = select.value !== "limited";
+        const isLimited = select.value === "limited";
+        minutes.hidden = !isLimited;
         const value = parseInt(minutes.value, 10);
         const valid = Number.isInteger(value) && value >= 1 && value <= 1440;
-        minutes.setAttribute("aria-invalid", valid ? "false" : "true");
+        minutes.setAttribute("aria-invalid", isLimited && !valid ? "true" : "false");
         draft.category_budgets[key] = select.value === "unlimited" ? -1 : select.value === "blocked" ? 0 : (valid ? value : 45);
         refreshSavebar();
       };

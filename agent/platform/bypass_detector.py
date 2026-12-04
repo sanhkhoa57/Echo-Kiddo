@@ -46,33 +46,63 @@ class BypassDetector:
 
         return detected
 
+    @staticmethod
+    def _read_proxy_from_hive(hive, reg_path: str) -> Dict[str, Any]:
+        result: Dict[str, Any] = {"enabled": False, "server": None, "pac_url": None}
+        with winreg.OpenKey(hive, reg_path, 0, winreg.KEY_READ) as key:
+            try:
+                proxy_enable, _ = winreg.QueryValueEx(key, "ProxyEnable")
+                if proxy_enable == 1:
+                    result["enabled"] = True
+                    try:
+                        server, _ = winreg.QueryValueEx(key, "ProxyServer")
+                        result["server"] = str(server)
+                    except FileNotFoundError:
+                        pass
+            except FileNotFoundError:
+                pass
+
+            try:
+                pac, _ = winreg.QueryValueEx(key, "AutoConfigURL")
+                if pac:
+                    result["pac_url"] = str(pac)
+            except FileNotFoundError:
+                pass
+        return result
+
     def detect_system_proxy(self) -> Dict[str, Any]:
-        """Checks if Windows Internet Settings has System Proxy enabled."""
+        """Checks if Windows Internet Settings has System Proxy or PAC enabled.
+        Scans loaded user hives under HKEY_USERS (works from Session 0 LocalSystem)
+        and falls back to HKEY_CURRENT_USER."""
         result = {"enabled": False, "server": None, "pac_url": None}
         if not _IS_WINDOWS or winreg is None:
             return result
 
+        subpath = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
+        # 1. Check loaded interactive user hives under HKEY_USERS (Session 0 safe)
         try:
-            reg_path = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, reg_path, 0, winreg.KEY_READ) as key:
-                try:
-                    proxy_enable, _ = winreg.QueryValueEx(key, "ProxyEnable")
-                    if proxy_enable == 1:
-                        result["enabled"] = True
-                        try:
-                            server, _ = winreg.QueryValueEx(key, "ProxyServer")
-                            result["server"] = str(server)
-                        except FileNotFoundError:
-                            pass
-                except FileNotFoundError:
-                    pass
+            with winreg.OpenKey(winreg.HKEY_USERS, "", 0, winreg.KEY_READ) as users_root:
+                idx = 0
+                while True:
+                    try:
+                        sid = winreg.EnumKey(users_root, idx)
+                    except OSError:
+                        break
+                    idx += 1
+                    if not sid.startswith("S-1-5-21-") or sid.endswith("_Classes"):
+                        continue
+                    try:
+                        found = self._read_proxy_from_hive(winreg.HKEY_USERS, f"{sid}\\{subpath}")
+                        if found.get("enabled") or found.get("pac_url"):
+                            return found
+                    except OSError:
+                        continue
+        except Exception as e:
+            logger.debug("Error scanning HKEY_USERS for system proxy: %s", e)
 
-                try:
-                    pac, _ = winreg.QueryValueEx(key, "AutoConfigURL")
-                    if pac:
-                        result["pac_url"] = str(pac)
-                except FileNotFoundError:
-                    pass
+        # 2. Fallback to HKEY_CURRENT_USER (interactive/dev mode)
+        try:
+            return self._read_proxy_from_hive(winreg.HKEY_CURRENT_USER, subpath)
         except Exception as e:
             logger.debug("Error querying system proxy registry: %s", e)
 
@@ -96,12 +126,13 @@ class BypassDetector:
         return detected
 
     def scan_all_bypass_vectors(self) -> Dict[str, Any]:
-        """Runs a complete bypass check across VPN, Proxy, and DoT."""
+        """Runs a complete bypass check across VPN, Proxy/PAC, and DoT."""
         vpn = self.detect_vpn_adapters()
         proxy = self.detect_system_proxy()
         dot = self.detect_dot_connections()
 
-        has_bypass = bool(vpn or proxy.get("enabled") or dot)
+        proxy_active = bool(proxy.get("enabled") or proxy.get("pac_url"))
+        has_bypass = bool(vpn or proxy_active or dot)
 
         if has_bypass:
             logger.warning("Bypass vectors detected! VPN: %s, Proxy: %s, DoT: %d", vpn, proxy, len(dot))

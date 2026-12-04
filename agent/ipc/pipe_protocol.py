@@ -136,29 +136,30 @@ class IpcEnvelope:
 
 
 class ChallengeManager:
-    """Manages short-lived challenge tokens (30s TTL) to prevent timing & replay attacks."""
+    """Manages short-lived challenge tokens (30s TTL) with thread safety and monotonic clock."""
 
     def __init__(self, ttl_seconds: float = 30.0):
         self.ttl = ttl_seconds
         self._challenges: Dict[str, float] = {}
+        self._lock = threading.Lock()
 
     def generate_challenge(self) -> str:
         token = uuid.uuid4().hex
-        self._challenges[token] = time.time() + self.ttl
-        self._cleanup()
+        with self._lock:
+            self._challenges[token] = time.monotonic() + self.ttl
+            self._cleanup_locked()
         return token
 
     def validate_and_consume(self, token: str) -> bool:
         if not token:
             return False
-        self._cleanup()
-        expire_at = self._challenges.pop(token, None)
-        if expire_at and time.time() <= expire_at:
-            return True
-        return False
+        with self._lock:
+            self._cleanup_locked()
+            expire_at = self._challenges.pop(token, None)
+            return bool(expire_at is not None and time.monotonic() <= expire_at)
 
-    def _cleanup(self) -> None:
-        now = time.time()
+    def _cleanup_locked(self) -> None:
+        now = time.monotonic()
         expired = [t for t, exp in self._challenges.items() if exp < now]
         for t in expired:
             self._challenges.pop(t, None)
@@ -200,9 +201,9 @@ class IpcPipeHandler:
             )
 
         elif msg_type == "GET_SESSION_STATUS":
-            # The Tray piggybacks idle time / lock state of the child's session on each poll
+            # The Tray piggybacks idle time / lock state / foreground app of the child's session on each poll
             if self.on_user_activity_fn and isinstance(payload, dict) and (
-                "idle_sec" in payload or "session_locked" in payload
+                "idle_sec" in payload or "session_locked" in payload or "foreground_app" in payload
             ):
                 try:
                     self.on_user_activity_fn(payload)
@@ -297,6 +298,17 @@ class IpcPipeHandler:
         )
 
 
+def _read_exact_pipe(pipe_handle, total_bytes: int) -> bytes:
+    """Reads exactly `total_bytes` from a byte-mode Windows Named Pipe."""
+    buf = bytearray()
+    while len(buf) < total_bytes:
+        _, chunk = win32file.ReadFile(pipe_handle, total_bytes - len(buf))
+        if not chunk:
+            break
+        buf.extend(chunk)
+    return bytes(buf)
+
+
 class IpcServer:
     """
     Listens on Named Pipe \\\\.\\pipe\\OGKServicePipe with fallback localhost socket.
@@ -381,6 +393,7 @@ class IpcServer:
         first = True
         security_attrs = build_pipe_security_attributes()
         while self.running:
+            pipe_handle = None
             try:
                 pipe_handle = win32pipe.CreateNamedPipe(
                     PIPE_NAME,
@@ -395,10 +408,20 @@ class IpcServer:
                 if first:
                     self._ready_event.set()
                     first = False
-                # Wait for client connection
-                win32pipe.ConnectNamedPipe(pipe_handle, None)
+                # Wait for client connection; ERROR_PIPE_CONNECTED (535) means client already connected
+                try:
+                    win32pipe.ConnectNamedPipe(pipe_handle, None)
+                except Exception as conn_err:
+                    if getattr(conn_err, "winerror", None) != 535:
+                        raise
                 threading.Thread(target=self._handle_pipe_client, args=(pipe_handle,), daemon=True).start()
+                pipe_handle = None  # ownership transferred to client thread
             except Exception as e:
+                if pipe_handle is not None:
+                    try:
+                        win32file.CloseHandle(pipe_handle)
+                    except Exception:
+                        pass
                 if self.running:
                     logger.error("Pipe server error: %s", e)
                 time.sleep(0.5)
@@ -407,14 +430,16 @@ class IpcServer:
         try:
             actual_sid = extract_client_process_sid(pipe_handle)
             # Read 4-byte length prefix
-            hr, prefix = win32file.ReadFile(pipe_handle, 4)
+            prefix = _read_exact_pipe(pipe_handle, 4)
             if len(prefix) < 4:
                 return
             msg_len = struct.unpack("<I", prefix)[0]
             if msg_len > 1024 * 1024:
                 return
 
-            hr, raw_bytes = win32file.ReadFile(pipe_handle, msg_len)
+            raw_bytes = _read_exact_pipe(pipe_handle, msg_len)
+            if len(raw_bytes) < msg_len:
+                return
             req_env = IpcEnvelope.unpack(raw_bytes)
             resp_env = self.handler.handle_envelope(req_env, actual_caller_sid=actual_sid)
             win32file.WriteFile(pipe_handle, resp_env.pack())
@@ -470,11 +495,12 @@ class IpcClient:
                             time.sleep(0.05)
                 try:
                     win32file.WriteFile(handle, envelope.pack())
-                    hr, prefix = win32file.ReadFile(handle, 4)
+                    prefix = _read_exact_pipe(handle, 4)
                     if len(prefix) == 4:
                         resp_len = struct.unpack("<I", prefix)[0]
-                        hr, resp_bytes = win32file.ReadFile(handle, resp_len)
-                        return IpcEnvelope.unpack(resp_bytes)
+                        resp_bytes = _read_exact_pipe(handle, resp_len)
+                        if len(resp_bytes) == resp_len:
+                            return IpcEnvelope.unpack(resp_bytes)
                 finally:
                     win32file.CloseHandle(handle)
             except Exception:

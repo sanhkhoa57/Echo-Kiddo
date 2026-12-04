@@ -17,12 +17,14 @@ import logging
 import os
 import secrets
 import sys
+import threading
 from pathlib import Path
 from typing import Optional
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 logger = logging.getLogger("OGK.FieldCrypto")
+_KEY_LOCK = threading.Lock()
 
 PREFIX = "enc:v1:"
 KEY_FILE_NAME = "agent.key"
@@ -61,7 +63,8 @@ def load_or_create_key(key_dir: Path) -> bytes:
 
     path = Path(key_dir) / KEY_FILE_NAME
     dpapi = _use_dpapi()
-    if path.exists():
+
+    def _read_existing() -> bytes:
         raw = path.read_bytes()
         if raw.startswith(b"DPAPI:"):
             return _dpapi_unprotect(raw[6:])
@@ -69,16 +72,29 @@ def load_or_create_key(key_dir: Path) -> bytes:
             return base64.b64decode(raw[4:])
         raise ValueError(f"Unrecognised key file format: {path}")
 
-    key = secrets.token_bytes(32)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    payload = b"DPAPI:" + _dpapi_protect(key) if dpapi else b"RAW:" + base64.b64encode(key)
-    path.write_bytes(payload)
-    if not dpapi:
+    with _KEY_LOCK:
+        if path.exists():
+            return _read_existing()
+
+        key = secrets.token_bytes(32)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = b"DPAPI:" + _dpapi_protect(key) if dpapi else b"RAW:" + base64.b64encode(key)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
         try:
-            os.chmod(path, 0o600)
-        except OSError:
-            pass
-    return key
+            fd = os.open(str(path), flags, 0o600)
+            try:
+                os.write(fd, payload)
+            finally:
+                os.close(fd)
+        except FileExistsError:
+            # Another process/thread created the key first; use theirs so tokens stay readable
+            return _read_existing()
+        if not dpapi:
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
+        return key
 
 
 class FieldCipher:

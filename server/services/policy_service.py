@@ -184,7 +184,10 @@ def update_policy_for_child(
         policy.app_rules_json = json.dumps([r.model_dump(mode="json") if hasattr(r, "model_dump") else r for r in update_data["app_rules"]])
     if "domain_rules" in update_data and update_data["domain_rules"] is not None:
         policy.domain_rules_json = json.dumps([r.model_dump(mode="json") if hasattr(r, "model_dump") else r for r in update_data["domain_rules"]])
-    if update_data.get("offline_pin"):
+    if update_data.get("offline_pin_hash"):
+        # Pre-hashed off the event loop (e.g. async route via asyncio.to_thread)
+        policy.offline_pin_hash = update_data["offline_pin_hash"]
+    elif update_data.get("offline_pin"):
         # Only the Argon2id hash is stored; the PIN never enters the audit log
         policy.offline_pin_hash = get_password_hash(update_data["offline_pin"])
 

@@ -14,7 +14,9 @@ from slowapi.errors import RateLimitExceeded
 
 from branding import APP_NAME
 
+from datetime import datetime, timezone
 from server.models.database import init_db, SessionLocal
+from server.models.revoked_session import RevokedSession
 from server.auth.dependencies import limiter
 from server.routers import (
     auth,
@@ -32,11 +34,15 @@ from server.auth.security import decode_jwt_token, verify_csrf_token
 
 
 async def retention_cleanup_worker():
-    """Background worker periodically purging events older than 90 days (FR-F3-04)."""
+    """Background worker periodically purging events older than 90 days (FR-F3-04) and expired revoked sessions."""
     while True:
         try:
             with SessionLocal() as db:
                 events.purge_events_older_than_90_days(db)
+                now_iso = datetime.now(timezone.utc).isoformat()
+                deleted_rev = db.query(RevokedSession).filter(RevokedSession.expires_at_utc < now_iso).delete()
+                if deleted_rev:
+                    db.commit()
         except Exception:
             pass
         # Run every 6 hours
@@ -112,11 +118,13 @@ async def csrf_protection(request: Request, call_next):
         and request.url.path not in CSRF_EXEMPT_PATHS
     ):
         session_cookie = request.cookies.get("ogk_session")
-        if session_cookie:
+        auth_hdr = request.headers.get("Authorization", "")
+        if session_cookie and not auth_hdr.startswith("Bearer "):
             try:
                 user_id = decode_jwt_token(session_cookie).get("sub") or ""
             except Exception:
-                user_id = ""
+                # Expired / invalid session cookie: let get_current_user return 401 instead of 403 CSRF
+                return await call_next(request)
             token = request.headers.get("X-CSRF-Token", "")
             if not user_id or not token or not verify_csrf_token(user_id, token):
                 return JSONResponse(

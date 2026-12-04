@@ -31,7 +31,7 @@ from branding import APP_NAME
 from agent.core.agent_db import AgentDatabase, DEFAULT_AGENT_DB_PATH
 from agent.core.event_buffer import EventBuffer
 from agent.core.screen_time import ScreenTimeManager, CLOCK_TAMPER_SUBJECT
-from agent.core.app_controller import AppController, LOCK_BLOCK_REASON
+from agent.core.app_controller import AppController, AppUsageTracker, LOCK_BLOCK_REASON
 from agent.core.pin_auth import verify_pin_hash, load_offline_pin_hash
 from agent.dns.domain_engine import DomainPolicyEngine
 from agent.dns.dns_proxy import DnsProxyServer
@@ -56,6 +56,8 @@ TRAY_LIVENESS_TIMEOUT_SEC = 15.0      # tray polls every 2s; silence this long =
 PIN_MAX_FAILURES = 5
 PIN_LOCKOUT_SEC = 900                 # 15 minutes
 OVERRIDE_BONUS_SEC = 900              # +15 minutes
+BYPASS_SCAN_INTERVAL_SEC = 30.0       # periodic VPN / proxy / DoT scan (M3)
+BYPASS_EVENT_COOLDOWN_SEC = 300.0     # record each bypass type at most once per 5 min
 # Events that are not about an app or a domain use this neutral subject
 SYSTEM_SUBJECT = "system"
 
@@ -90,6 +92,8 @@ class OGKServiceCore:
         self._last_block_notified: Dict[str, float] = {}
         self._pending_warning: Optional[str] = None
         self._last_tray_poll_monotonic: float = time.monotonic()
+        self._reported_foreground_app: Optional[tuple] = None
+        self._last_bypass_logged: Dict[str, float] = {}
         self._pin_failures: int = 0
         self._pin_locked_until_monotonic: float = 0.0
 
@@ -100,6 +104,7 @@ class OGKServiceCore:
             event_buffer=self.event_buffer,
             on_blocked_callback=self._note_block,
         )
+        self.app_usage_tracker = AppUsageTracker(event_buffer=self.event_buffer)
         self.domain_engine = DomainPolicyEngine()
         self.dns_proxy = DnsProxyServer(
             engine=self.domain_engine, host="127.0.0.1", port=53,
@@ -269,26 +274,31 @@ class OGKServiceCore:
 
     def _verify_parent_pin(self, pin: str) -> bool:
         """Verifies the parent offline PIN against the stored Argon2id hash.
-        No default PIN exists. On success grants a temporary override (override_granted)."""
-        now = time.monotonic()
-        if now < self._pin_locked_until_monotonic:
-            logger.warning("Parent PIN entry is temporarily locked after repeated failures.")
-            return False
+        No default PIN exists. Serialized under _state_lock to prevent concurrent brute-force races."""
+        with self._state_lock:
+            now = time.monotonic()
+            if now < self._pin_locked_until_monotonic:
+                logger.warning("Parent PIN entry is temporarily locked after repeated failures.")
+                return False
 
-        pin_hash = load_offline_pin_hash(self.db)
-        if not pin_hash:
-            logger.warning("No parent PIN is configured for this device; offline unlock unavailable.")
-            return False
+            pin_hash = load_offline_pin_hash(self.db)
+            if not pin_hash:
+                logger.warning("No parent PIN is configured for this device; offline unlock unavailable.")
+                return False
 
-        if verify_pin_hash(pin, pin_hash):
-            self._pin_failures = 0
+            if verify_pin_hash(pin, pin_hash):
+                self._pin_failures = 0
+                should_grant = True
+            else:
+                self._pin_failures += 1
+                if self._pin_failures >= PIN_MAX_FAILURES:
+                    self._pin_failures = 0
+                    self._pin_locked_until_monotonic = now + PIN_LOCKOUT_SEC
+                should_grant = False
+
+        if should_grant:
             self._grant_parent_override()
             return True
-
-        self._pin_failures += 1
-        if self._pin_failures >= PIN_MAX_FAILURES:
-            self._pin_failures = 0
-            self._pin_locked_until_monotonic = now + PIN_LOCKOUT_SEC
         return False
 
     def _grant_parent_override(self, seconds: int = OVERRIDE_BONUS_SEC) -> None:
@@ -304,10 +314,56 @@ class OGKServiceCore:
         self._record_event_safe("override_granted", SYSTEM_SUBJECT, duration_sec=seconds)
 
     def _on_user_activity(self, payload: Dict[str, Any]) -> None:
-        """Idle seconds and lock state of the child's session, reported by OGK-Tray."""
+        """Idle seconds, lock state, and foreground app of the child's session, reported by OGK-Tray."""
         self.screen_time_mgr.report_user_activity(
             payload.get("idle_sec"), payload.get("session_locked")
         )
+        fg_app = payload.get("foreground_app")
+        if isinstance(fg_app, str) and fg_app.strip():
+            with self._state_lock:
+                self._reported_foreground_app = (fg_app.strip(), time.monotonic())
+
+    def _current_foreground_app(self) -> Optional[str]:
+        """Returns the foreground app reported by OGK-Tray (fresh within 15s), or reads it
+        directly when running in an interactive desktop session."""
+        with self._state_lock:
+            reported = self._reported_foreground_app
+        if reported is not None:
+            app_name, at_mono = reported
+            if 0.0 <= (time.monotonic() - at_mono) <= 15.0:
+                return app_name
+        if not _IS_WINDOWS or os.getenv("OGK_TESTING") == "1":
+            return None
+        try:
+            from agent.core.app_controller import get_process_session_id
+            sid = get_process_session_id(os.getpid())
+            if sid is not None and sid != 0:
+                from agent.ui.tray_app import get_foreground_app_name
+                return get_foreground_app_name()
+        except Exception:
+            pass
+        return None
+
+    def _check_bypass_vectors(self) -> Dict[str, Any]:
+        """Scans for VPN adapters, system proxy, and DoT (port 853) and logs events with cooldown."""
+        result = self.bypass_detector.scan_all_bypass_vectors()
+        if not result.get("has_bypass"):
+            return result
+        now = time.monotonic()
+        subjects = []
+        if result.get("vpn_adapters"):
+            subjects.append("bypass_vpn")
+        proxy_info = result.get("system_proxy") or {}
+        if proxy_info.get("enabled") or proxy_info.get("pac_url"):
+            subjects.append("bypass_proxy")
+        if result.get("dot_connections"):
+            subjects.append("bypass_dot")
+        for subj in subjects:
+            last = self._last_bypass_logged.get(subj)
+            if last is None or (now - last) >= BYPASS_EVENT_COOLDOWN_SEC:
+                self._last_bypass_logged[subj] = now
+                self._record_event_safe("quota_warning", subj, duration_sec=0)
+        return result
 
     # ------------------------------------------------------------------ no-stealth guardrail
     def _on_tray_ready(self) -> None:
@@ -344,8 +400,9 @@ class OGKServiceCore:
             self.browser_guard.restore_browser_policies()
         except Exception as e:
             logger.error("Failed restoring browser policies during UNPROTECTED_HALT: %s", e)
-        # Clear manual locks
+        # Clear manual locks and close any open app usage segment
         self.screen_time_mgr.set_manual_lock(False)
+        self.app_usage_tracker.flush()
 
     def _on_device_revoked(self) -> None:
         """The parent removed this device on the dashboard: release every restriction and
@@ -418,10 +475,12 @@ class OGKServiceCore:
         self._apply_protection()
 
         # 5. Start background async loop for DNS Proxy & Sync Client
-        threading.Thread(target=self._run_async_worker, daemon=True).start()
+        self._async_thread = threading.Thread(target=self._run_async_worker, daemon=True)
+        self._async_thread.start()
 
         # 6. Start synchronous monitoring loop (Process scanner, Screen time tick, Session check)
-        threading.Thread(target=self._run_monitoring_loop, daemon=True).start()
+        self._monitor_thread = threading.Thread(target=self._run_monitoring_loop, daemon=True)
+        self._monitor_thread.start()
 
     def _on_lock_now(self) -> None:
         """Handles immediate LOCK_NOW workstation locking when running in an interactive session."""
@@ -474,24 +533,27 @@ class OGKServiceCore:
         self._async_loop.run_until_complete(_main_async())
 
     def _run_monitoring_loop(self) -> None:
-        """Runs periodic checks: 1s screen time tick, 2s process scan, 3s session launcher."""
+        """Runs periodic checks using time.monotonic() so backwards clock jumps never freeze enforcement."""
         last_scan_time = 0.0
         last_launcher_time = 0.0
         last_tamper_check_time = 0.0
+        last_bypass_check_time = 0.0
 
         while self.running:
             try:
-                now = time.time()
+                now = time.monotonic()
 
                 # If UNPROTECTED_HALT is active, do not enforce limits
                 if self.session_launcher.is_unprotected_halt:
+                    self.app_usage_tracker.flush()
                     time.sleep(1.0)
                     continue
 
                 # Unpaired by the parent: enforce nothing until the device is paired again
                 if self.server_client.revoked:
+                    self.app_usage_tracker.flush()
                     self._released_after_unpair = True
-                    if now - last_launcher_time >= 3.0:
+                    if last_launcher_time == 0.0 or (now - last_launcher_time) >= 3.0:
                         last_launcher_time = now
                         self.session_launcher.trigger_launch_if_needed()
                     time.sleep(1.0)
@@ -506,7 +568,7 @@ class OGKServiceCore:
 
                 # Session launcher (every 3s) before the process scan, so the very first
                 # pass shows the tray without waiting for a full process enumeration
-                if now - last_launcher_time >= 3.0:
+                if last_launcher_time == 0.0 or (now - last_launcher_time) >= 3.0:
                     last_launcher_time = now
                     self.session_launcher.trigger_launch_if_needed()
 
@@ -522,8 +584,22 @@ class OGKServiceCore:
                 policy = self.server_client.active_policy
                 is_locked, reason, warning = self._evaluate_lock(policy)
 
+                # 2b. Track active foreground app usage (emits app_start / app_stop for F3 reports)
+                usage_active = (
+                    not is_locked
+                    and not self.screen_time_mgr.is_session_locked
+                    and not self.screen_time_mgr.manual_lock_active
+                    and not self.screen_time_mgr.is_parent_paused()
+                    and self.screen_time_mgr.get_idle_seconds() <= 300.0
+                )
+                self.app_usage_tracker.update(
+                    self._current_foreground_app(),
+                    is_active=usage_active,
+                    policy_id=str(self.server_client.current_policy_version),
+                )
+
                 # 3. Process scan & enforcement (every 2s)
-                if now - last_scan_time >= 2.0:
+                if last_scan_time == 0.0 or (now - last_scan_time) >= 2.0:
                     last_scan_time = now
                     app_rules = policy.get("app_rules", [])
                     cat_quotas = policy.get("category_quotas", {})
@@ -536,9 +612,14 @@ class OGKServiceCore:
                     )
 
                 # 5. Anti-tamper DNS check (every 10s), only while our proxy is answering
-                if now - last_tamper_check_time >= 10.0 and self.dns_proxy.is_running:
+                if (last_tamper_check_time == 0.0 or (now - last_tamper_check_time) >= 10.0) and self.dns_proxy.is_running:
                     last_tamper_check_time = now
                     self.net_guard.check_and_enforce_anti_tamper()
+
+                # 6. Bypass vector scan (VPN / System Proxy / DoT port 853, every 30s)
+                if last_bypass_check_time == 0.0 or (now - last_bypass_check_time) >= BYPASS_SCAN_INTERVAL_SEC:
+                    last_bypass_check_time = now
+                    self._check_bypass_vectors()
 
                 time.sleep(1.0)
             except Exception as e:
@@ -546,9 +627,17 @@ class OGKServiceCore:
                 time.sleep(1.0)
 
     def stop(self) -> None:
-        """Clean shutdown and rollback."""
+        """Clean shutdown and rollback (joins worker threads first so they cannot re-lock DNS)."""
         logger.info("Stopping OGK Service Core...")
         self.running = False
+
+        # Wait briefly for monitoring & async loops to exit before restoring DNS
+        for attr in ("_monitor_thread", "_async_thread"):
+            th = getattr(self, attr, None)
+            if th is not None and th.is_alive() and th is not threading.current_thread():
+                th.join(timeout=3.0)
+
+        self.app_usage_tracker.flush()
 
         # Stop IPC server
         if hasattr(self, "ipc_server") and self.ipc_server:
@@ -573,8 +662,9 @@ if _IS_WINDOWS and "win32serviceutil" in sys.modules:
 
         def SvcStop(self):
             self.ReportServiceStatus(win32service.SERVICE_STOP_PENDING)
-            win32event.SetEvent(self.stop_event)
+            # Stop core & restore DNS BEFORE signalling SvcDoRun to exit
             self.core.stop()
+            win32event.SetEvent(self.stop_event)
 
         def SvcDoRun(self):
             if not acquire_agent_single_instance():

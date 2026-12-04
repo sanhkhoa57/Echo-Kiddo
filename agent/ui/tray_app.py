@@ -136,6 +136,33 @@ def lock_workstation() -> bool:
         return bool(user32.LockWorkStation())
     except Exception:
         return False
+
+
+def get_foreground_app_name() -> Optional[str]:
+    """Executable name (e.g. 'chrome.exe') of the active foreground window in this session.
+    Never returns window titles or URLs (strict F3 privacy compliance)."""
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+        import psutil
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.GetForegroundWindow.restype = wintypes.HWND
+        user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return None
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if not pid.value:
+            return None
+        name = psutil.Process(int(pid.value)).name()
+        return name.lower() if name else None
+    except Exception:
+        return None
 # warning code from the service -> minutes left
 QUOTA_WARNING_MINUTES = {"warn_10m": 10, "warn_5m": 5, "warn_1m": 1}
 GRACE_WARNING = "GRACE_PERIOD_60S"
@@ -286,7 +313,7 @@ class TrayApplication:
         return status
 
     def _activity_report(self) -> Dict[str, Any]:
-        """Idle time / lock state of this session for the service's screen-time counter."""
+        """Idle time, lock state, and foreground app exe name of this session for OGK-Service."""
         report: Dict[str, Any] = {}
         if self.headless:
             return report
@@ -296,6 +323,9 @@ class TrayApplication:
         locked = is_workstation_locked()
         if locked is not None:
             report["session_locked"] = locked
+        fg_app = get_foreground_app_name()
+        if fg_app:
+            report["foreground_app"] = fg_app
         return report
 
     def enforce_session_lock(self) -> None:
@@ -544,9 +574,14 @@ class TrayApplication:
         self.grace_window_open = True
 
         def _countdown():
-            win, body = ui_theme.make_window(
-                f"{APP_NAME} - Hết giờ", "Đã hết thời gian dùng máy hôm nay", tone="warn", width=540,
-            )
+            try:
+                win, body = ui_theme.make_window(
+                    f"{APP_NAME} - Hết giờ", "Đã hết thời gian dùng máy hôm nay", tone="warn", width=540,
+                )
+            except Exception as e:
+                self.grace_window_open = False
+                logger.error("Failed creating grace countdown window: %s", e)
+                return
             root = win
             ui_theme.body_text(
                 body,
@@ -845,9 +880,15 @@ def watch_quit_event(on_quit: Callable[[], None]) -> bool:
 
     def _wait() -> None:
         INFINITE = 0xFFFFFFFF
-        if kernel32.WaitForSingleObject(ctypes.c_void_p(handle), INFINITE) == 0:
-            logger.info("Installer asked the tray to close; removing the icon.")
-            on_quit()
+        try:
+            if kernel32.WaitForSingleObject(ctypes.c_void_p(handle), INFINITE) == 0:
+                logger.info("Installer asked the tray to close; removing the icon.")
+                on_quit()
+        finally:
+            try:
+                kernel32.CloseHandle(ctypes.c_void_p(handle))
+            except Exception:
+                pass
 
     threading.Thread(target=_wait, daemon=True, name="tray-quit-event").start()
     return True
@@ -870,9 +911,16 @@ def open_setup_window() -> bool:
     if sys.platform != "win32" or os.getenv("OGK_TESTING") == "1":
         return False
     import ctypes
+    from ctypes import wintypes
     program, params, cwd = setup_window_command()
-    rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", program, params, cwd, 1)
-    if int(rc) <= 32:
+    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    shell32.ShellExecuteW.argtypes = [
+        wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR,
+        wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.c_int,
+    ]
+    shell32.ShellExecuteW.restype = ctypes.c_void_p
+    rc = shell32.ShellExecuteW(None, "runas", program, params, cwd, 1)
+    if not rc or int(rc) <= 32:
         logger.info("Setup window not opened (UAC cancelled or failed, code %s)", rc)
         return False
     return True

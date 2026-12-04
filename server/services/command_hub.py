@@ -11,6 +11,10 @@ from fastapi import WebSocket
 from server.services.policy_service import POLICY_SECRET
 
 
+MAX_PENDING_COMMANDS_PER_DEVICE = 100
+WS_SEND_TIMEOUT_SEC = 4.0
+
+
 class CommandHub:
     """Manages WebSocket connections and immediate dispatch of urgent commands."""
 
@@ -29,22 +33,46 @@ class CommandHub:
 
     async def connect(self, device_id: str, websocket: WebSocket) -> None:
         await websocket.accept()
+        previous: WebSocket | None = None
         async with self.lock:
+            previous = self.active_connections.get(device_id)
             self.active_connections[device_id] = websocket
             queued = list(self.pending_commands.setdefault(device_id, []))
+        if previous is not None and previous is not websocket:
+            try:
+                await previous.close(code=1000)
+            except Exception:
+                pass
         # Flush any commands queued while the device was reconnecting
         for payload in queued:
             try:
-                await websocket.send_json(payload)
+                await asyncio.wait_for(websocket.send_json(payload), timeout=WS_SEND_TIMEOUT_SEC)
             except Exception:
                 await self.disconnect(device_id, websocket)
                 break
 
-    async def disconnect(self, device_id: str, websocket: WebSocket | None = None) -> None:
+    async def disconnect(
+        self,
+        device_id: str,
+        websocket: WebSocket | None = None,
+        *,
+        close_code: int = 1008,
+        clear_pending: bool = False,
+    ) -> None:
+        to_close: WebSocket | None = None
         async with self.lock:
             current = self.active_connections.get(device_id)
             if current is not None and (websocket is None or current is websocket):
                 del self.active_connections[device_id]
+                if websocket is None:
+                    to_close = current
+            if clear_pending:
+                self.pending_commands.pop(device_id, None)
+        if to_close is not None:
+            try:
+                await to_close.close(code=close_code)
+            except Exception:
+                pass
 
     def is_connected(self, device_id: str) -> bool:
         return device_id in self.active_connections
@@ -78,18 +106,18 @@ class CommandHub:
         }
 
         async with self.lock:
-            if device_id not in self.pending_commands:
-                self.pending_commands[device_id] = []
-            self.pending_commands[device_id].append(payload)
-
+            queue = self.pending_commands.setdefault(device_id, [])
+            queue.append(payload)
+            if len(queue) > MAX_PENDING_COMMANDS_PER_DEVICE:
+                del queue[:-MAX_PENDING_COMMANDS_PER_DEVICE]
             ws = self.active_connections.get(device_id)
-            if ws:
-                try:
-                    await ws.send_json(payload)
-                except Exception:
-                    # Connection might have dropped
-                    if device_id in self.active_connections:
-                        del self.active_connections[device_id]
+
+        # Network I/O runs OUTSIDE self.lock so a stalled socket never blocks other devices
+        if ws is not None:
+            try:
+                await asyncio.wait_for(ws.send_json(payload), timeout=WS_SEND_TIMEOUT_SEC)
+            except Exception:
+                await self.disconnect(device_id, ws)
 
         return payload
 
@@ -103,6 +131,18 @@ class CommandHub:
             queue = self.pending_commands.get(device_id, [])
             self.pending_commands[device_id] = [c for c in queue if c["command_id"] != cmd_id]
         return True
+
+    def ack_command_ids(self, device_id: str, command_ids: list[str]) -> int:
+        """Synchronously removes heartbeat-acknowledged command IDs from the pending queue."""
+        if not command_ids:
+            return 0
+        acked = set(command_ids)
+        queue = self.pending_commands.get(device_id)
+        if not queue:
+            return 0
+        before = len(queue)
+        self.pending_commands[device_id] = [c for c in queue if c["command_id"] not in acked]
+        return before - len(self.pending_commands[device_id])
 
     def get_pending_commands(self, device_id: str) -> list[dict[str, Any]]:
         """Returns pending commands for inclusion in 60s Heartbeat response."""

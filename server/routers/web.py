@@ -277,9 +277,19 @@ def _child_context(child: Child, db: Session) -> dict:
     }
 
 
+def _is_https_request(request: Request) -> bool:
+    if request.url.scheme == "https":
+        return True
+    peer = request.client.host if request.client else ""
+    if peer in ("127.0.0.1", "::1"):
+        proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+        return proto == "https"
+    return False
+
+
 def _session_cookie_kwargs(request: Request) -> dict:
     return {
-        "secure": request.url.scheme == "https",
+        "secure": _is_https_request(request),
         "samesite": "lax",
         "max_age": SESSION_COOKIE_EXPIRE_HOURS * 3600,
     }
@@ -494,10 +504,14 @@ def login_submit(
     # Check lockout
     now = datetime.now(timezone.utc)
     if user.locked_until_utc:
-        locked_time = datetime.fromisoformat(user.locked_until_utc.replace("Z", "+00:00"))
-        if now < locked_time:
+        locked_time = _parse_utc(user.locked_until_utc)
+        if locked_time and now < locked_time:
             diff_min = int((locked_time - now).total_seconds() // 60) + 1
             return login_page(request, error=f"Tài khoản đang bị khóa tạm thời. Thử lại sau {diff_min} phút.")
+        # Lockout expired: reset counters so the next mistype doesn't immediately re-lock
+        user.locked_until_utc = None
+        user.failed_login_count = 0
+        db.commit()
 
     if not verify_password(password, user.password_hash):
         user.failed_login_count += 1
@@ -700,11 +714,16 @@ def _audit_value_text(raw: str | None) -> str:
 @web_router.get("/audit/view", response_class=HTMLResponse)
 def audit_view(
     request: Request,
+    page: int = 1,
     user: Optional[User] = Depends(get_current_user_optional),
     db: Session = Depends(get_db)
 ):
     """Audit trail (NT5). Only entries about the signed-in family's own children are shown."""
+    page = max(1, page)
+    page_size = 50
     entries = []
+    total_entries = 0
+    total_pages = 1
     if user:
         children = db.query(Child).filter(Child.parent_id == user.id).all()
         if session_role(user) == "child-view":
@@ -712,11 +731,16 @@ def audit_view(
         names = {c.id: c.display_name for c in children}
         logs = []
         if names:
+            base_q = db.query(AuditLog).filter(AuditLog.child_id.in_(list(names)))
+            total_entries = base_q.count()
+            total_pages = max(1, (total_entries + page_size - 1) // page_size)
+            if page > total_pages:
+                page = total_pages
             logs = (
-                db.query(AuditLog)
-                .filter(AuditLog.child_id.in_(list(names)))
+                base_q
                 .order_by(AuditLog.ts_utc.desc())
-                .limit(100)
+                .offset((page - 1) * page_size)
+                .limit(page_size)
                 .all()
             )
         tz = local_tz()
@@ -739,6 +763,9 @@ def audit_view(
         {
             "current_user": user,
             "entries": entries,
+            "page": page,
+            "total_pages": total_pages,
+            "total_entries": total_entries,
             "csrf_token": generate_csrf_token(user.id if user else "anon"),
             "active_nav": "audit",
         },

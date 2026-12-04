@@ -18,9 +18,24 @@ from server.auth.security import (
     verify_csrf_token,
 )
 
+def get_client_ip(request: Request) -> str:
+    """Extracts the real client IP when behind a trusted local reverse proxy (e.g. Cloudflare Tunnel)."""
+    peer = get_remote_address(request)
+    if peer in ("127.0.0.1", "::1"):
+        cf_ip = request.headers.get("CF-Connecting-IP")
+        if cf_ip and cf_ip.strip():
+            return cf_ip.strip()
+        xff = request.headers.get("X-Forwarded-For")
+        if xff:
+            first = xff.split(",")[0].strip()
+            if first:
+                return first
+    return peer
+
+
 # Rate limiter by client IP address (disabled in test suite when OGK_TESTING=1)
 limiter = Limiter(
-    key_func=get_remote_address,
+    key_func=get_client_ip,
     enabled=os.getenv("OGK_TESTING") != "1",
 )
 
@@ -162,7 +177,11 @@ def get_current_user_optional(
         if is_session_revoked(db, payload):
             return None
         user = db.get(User, user_id)
-        return attach_session_scope(user, payload) if user else None
+        if not user:
+            return None
+        if user.locked_until_utc and user.locked_until_utc > datetime.now(timezone.utc).isoformat():
+            return None
+        return attach_session_scope(user, payload)
     except Exception:
         return None
 

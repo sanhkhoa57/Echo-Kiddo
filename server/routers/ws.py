@@ -1,8 +1,7 @@
 """WebSocket Realtime Router (/ws/agent/{device_id})."""
-from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect, status
-from sqlalchemy.orm import Session
+from fastapi import APIRouter, WebSocket, WebSocketDisconnect, status
 
-from server.models.database import get_db
+from server.models.database import SessionLocal
 from server.models.device import Device
 from server.auth.security import decode_jwt_token
 from server.services.command_hub import command_hub
@@ -10,11 +9,17 @@ from server.services.command_hub import command_hub
 router = APIRouter(tags=["WebSocket"])
 
 
+def _lookup_active_device(device_id: str) -> bool:
+    """Short-lived DB lookup so WebSocket connections never hold a pooled session open."""
+    with SessionLocal() as db:
+        device = db.get(Device, device_id)
+        return bool(device and not device.token_revoked)
+
+
 @router.websocket("/ws/agent/{device_id}")
 async def agent_websocket_endpoint(
     websocket: WebSocket,
     device_id: str,
-    db: Session = Depends(get_db),
 ):
     """Realtime WebSocket endpoint for instant (< 5s) command dispatch and acknowledgements."""
     # 1. Authenticate WebSocket connection
@@ -41,9 +46,8 @@ async def agent_websocket_endpoint(
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
         return
 
-    # Verify device status in DB
-    device = db.get(Device, device_id)
-    if not device or device.token_revoked:
+    # Verify device status in DB using a short-lived session (released before WS loop)
+    if not _lookup_active_device(device_id):
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
         return
 

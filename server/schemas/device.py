@@ -29,6 +29,7 @@ class HeartbeatRequest(BaseModel):
     local_utc: str
     monotonic_sec: float = Field(ge=0.0)
     policy_version: int = Field(ge=0)
+    acked_command_ids: list[str] = Field(default_factory=list, max_length=200)
 
 
 class HeartbeatResponse(BaseModel):

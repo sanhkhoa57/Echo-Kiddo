@@ -138,9 +138,9 @@ class SessionAgentLauncher:
             if self._register_failed_attempt():
                 return False
 
-        # Throttle launch attempts to every 3 seconds
-        now = time.time()
-        if now - self.last_launch_time < 3.0:
+        # Throttle launch attempts to every 3 seconds (monotonic so clock changes never freeze relaunch)
+        now = time.monotonic()
+        if self.last_launch_time > 0.0 and (now - self.last_launch_time) < 3.0:
             return False
         self.last_launch_time = now
 

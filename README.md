@@ -33,17 +33,17 @@ Tuân thủ nghiêm ngặt Mục 2 của `docs/technical-specification.md`:
 │   └── ui/                      # Khay hệ thống pystray + Tkinter UI
 ├── server/                      # EC Server (FastAPI + SQLite WAL)
 │   ├── auth/                    # Argon2id, JWT, Anti-IDOR, CSRF Token
-│   ├── models/                  # SQLAlchemy 2.0 ORM (8 bảng CSDL)
-│   ├── migrations/              # Alembic (0001_initial_schema) + alembic.ini
-│   ├── routers/                 # REST API v1 (Auth, Enroll, Policy, Events, Commands, Reports)
+│   ├── models/                  # SQLAlchemy 2.0 ORM (10 bảng CSDL)
+│   ├── migrations/              # Alembic (0001–0003) + alembic.ini
+│   ├── routers/                 # REST API v1 (Auth, Enroll, Policy, Events, Commands, Reports, Audit)
 │   ├── schemas/                 # Pydantic v2 schemas với validator eTLD+1 nghiêm ngặt
 │   ├── seeds/                   # Danh mục 235 tên miền an toàn mẫu (domain_catalog.json)
 │   └── services/                # Policy Signer (HMAC), Realtime WebSocket Command Hub
-├── dashboard/                   # Web Dashboard (Jinja2 + HTMX + Chart.js)
+├── dashboard/                   # Web Dashboard (Jinja2 + HTML/CSS + Vanilla JS, responsive mobile)
 │   └── templates/               # Giao diện Phụ huynh, "Hôm nay em đã dùng gì", Audit Trail
 ├── demo/                        # Kịch bản Demo & Seeder dữ liệu mẫu (seed_demo.py)
 ├── docs/                        # Tài liệu đặc tả: Kiến trúc, Chức năng, Kỹ thuật, Privacy, Threat Model
-└── tests/                       # 237 automated test cases (Unit & E2E Integration)
+└── tests/                       # 250 automated test cases (Unit & E2E Integration)
 ```
 
 ---
@@ -59,8 +59,8 @@ Tuân thủ nghiêm ngặt Mục 2 của `docs/technical-specification.md`:
 Mở PowerShell (Run as Administrator):
 
 ```powershell
-# 1. Điều hướng vào thư mục dự án
-cd "d:\Trong\1. Đại học\Hk 1 2026-2027\2. Mạng máy tính\1. Đồ án"
+# 1. Điều hướng vào thư mục gốc của dự án
+cd <duong-dan-thu-muc-du-an>
 
 # 2. Tạo và kích hoạt môi trường ảo Python
 python -m venv .venv
@@ -104,7 +104,7 @@ Khi đổi model: `alembic -c server/alembic.ini revision --autogenerate -m "mô
 .\scripts\run_dev.ps1 server      # Khởi động Server qua HTTPS trên 0.0.0.0:8000
 .\scripts\run_dev.ps1 agent       # Khởi động Agent có Certificate Pinning
 .\scripts\run_dev.ps1 tray        # Khởi động Tray UI hiển thị trực quan
-.\scripts\run_dev.ps1 all         # Tự động setup + chạy toàn bộ 237 tests + benchmark M4
+.\scripts\run_dev.ps1 all         # Tự động setup + chạy toàn bộ bộ kiểm thử + benchmark M4
 
 # Cách 2: Sử dụng Python trực tiếp
 python scripts/setup_lab.py
@@ -161,11 +161,11 @@ python agent/cleanup/ogk_cleanup.py --pin 1234
 
 ## 5. Chạy Kiểm Thử & Đo Lường Hiệu Năng (M4)
 
-### 5.1. Chạy Toàn Bộ Test Suite (237 Tests)
+### 5.1. Chạy Toàn Bộ Test Suite (250 Tests)
 ```powershell
 pytest -v
 ```
-Toàn bộ 164 kiểm thử bao gồm:
+Toàn bộ 250 kiểm thử bao gồm:
 - **Unit Tests**: Mã hóa Argon2id, chống IDOR, xác thực chữ ký HMAC-SHA256, kiểm tra ma trận 7x48, đồng hồ đơn điệu `time.monotonic()`, phát hiện chỉnh lùi giờ, Suffix Trie $O(k)$, cache DNS TTL.
 - **5 Kịch bản Tích hợp End-to-End**:
   1. Quy trình Ghép đôi thiết bị (Nghị định 13/2023).

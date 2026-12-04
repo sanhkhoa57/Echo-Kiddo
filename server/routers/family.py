@@ -6,6 +6,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from server.auth.dependencies import get_child_for_parent, require_parent
@@ -22,6 +23,7 @@ from server.routers.reports import (
 )
 from server.schemas.child import ChildCreate, ChildResponse
 from server.services.command_hub import command_hub
+from server.routers.heartbeat import LIVE_USAGE
 from server.services.policy_service import create_default_policy_for_child
 
 router = APIRouter(prefix="/api/v1", tags=["Family"])
@@ -105,7 +107,8 @@ async def revoke_device(
         old_value_json=json.dumps({"device_id": device.id, "device_name": device.device_name}),
     ))
     db.commit()
-    await command_hub.disconnect(device.id)
+    LIVE_USAGE.pop(device.id, None)
+    await command_hub.disconnect(device.id, close_code=1008, clear_pending=True)
     return {"status": "REVOKED", "device_id": device.id}
 
 
@@ -131,17 +134,7 @@ async def approve_request(
     child = get_child_for_parent(child_id, db, current_user)
     req = _pending_request_or_404(child.id, payload.request_key, db)
 
-    devices = db.query(Device).filter(Device.child_id == child.id, Device.token_revoked == 0).all()
-    targets = [d for d in devices if d.id == req.device_id] or devices
-    dispatched = []
-    for dev in targets:
-        res = await command_hub.send_command(
-            device_id=dev.id,
-            command="ADD_TIME_15M",
-            params={"bonus_seconds": BONUS_SECONDS},
-        )
-        dispatched.append({"device_id": dev.id, "command_id": res["command_id"]})
-
+    # Claim the approval atomically BEFORE dispatching ADD_TIME_15M to prevent double-grant race
     db.add(Event(
         idempotency_key=override_key_for(req.idempotency_key),
         ts=datetime.now(timezone.utc).isoformat(),
@@ -161,7 +154,26 @@ async def approve_request(
         old_value_json=json.dumps({"request_key": req.idempotency_key, "requested_at": req.ts}),
         new_value_json=json.dumps({"command": "ADD_TIME_15M", "bonus_seconds": BONUS_SECONDS}),
     ))
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Yêu cầu này đã được duyệt trước đó.",
+        ) from None
+
+    devices = db.query(Device).filter(Device.child_id == child.id, Device.token_revoked == 0).all()
+    targets = [d for d in devices if d.id == req.device_id] or devices
+    dispatched = []
+    for dev in targets:
+        res = await command_hub.send_command(
+            device_id=dev.id,
+            command="ADD_TIME_15M",
+            params={"bonus_seconds": BONUS_SECONDS},
+        )
+        dispatched.append({"device_id": dev.id, "command_id": res["command_id"]})
+
     return {"status": "APPROVED", "bonus_seconds": BONUS_SECONDS, "targets": dispatched}
 
 

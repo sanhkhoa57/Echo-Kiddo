@@ -1,8 +1,10 @@
 """Enrollment and Device Provisioning Service (Section 4.3, FR-LC-01)."""
+import json
 import secrets
 import hashlib
 from datetime import datetime, timezone, timedelta
 from fastapi import HTTPException, status
+from sqlalchemy import update
 from sqlalchemy.orm import Session
 
 from server.models.pairing_code import PairingCode
@@ -52,14 +54,14 @@ def generate_pairing_code(
     )
     db.add(pairing_entry)
 
-    # Record AuditLog
+    # Record AuditLog (never store the plaintext pairing code in audit_logs)
     audit = AuditLog(
         actor_id=parent_id,
         actor_role="parent",
         child_id=child_id,
         ip_address=ip_address,
         action="CREATE_PAIRING_CODE",
-        new_value_json=f'{{"code": "{code}", "expires_at": "{expires_at.isoformat()}"}}',
+        new_value_json=json.dumps({"expires_at": expires_at.isoformat()}),
     )
     db.add(audit)
 
@@ -97,8 +99,17 @@ def enroll_device(
             detail="Mã ghép đôi đã hết hạn (quá 10 phút). Vui lòng tạo mã mới.",
         )
 
-    # Mark pairing code as used
-    pairing.used_at_utc = now_iso
+    # Atomically claim the pairing code to prevent TOCTOU double-enrollment
+    claim = db.execute(
+        update(PairingCode)
+        .where(PairingCode.code == code_str, PairingCode.used_at_utc.is_(None))
+        .values(used_at_utc=now_iso)
+    )
+    if claim.rowcount != 1:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Mã ghép đôi này đã được sử dụng.",
+        )
 
     # Create Device
     device = Device(
@@ -131,14 +142,14 @@ def enroll_device(
         policy = create_default_policy_for_child(pairing.child_id, db)
     policy = ensure_policy_signature(policy, db)
 
-    # Record AuditLog
+    # Record AuditLog (properly JSON-escaped)
     audit = AuditLog(
         actor_id=device.id,
         actor_role="device-agent",
         child_id=pairing.child_id,
         ip_address=ip_address,
         action="ENROLL_DEVICE",
-        new_value_json=f'{{"device_id": "{device.id}", "device_name": "{device_name}"}}',
+        new_value_json=json.dumps({"device_id": device.id, "device_name": device_name}, ensure_ascii=False),
     )
     db.add(audit)
 

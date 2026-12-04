@@ -13,6 +13,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+import threading
 from contextlib import contextmanager
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
@@ -84,6 +85,7 @@ class AgentDatabase:
 
         # Ensure directory exists
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._cipher_lock = threading.Lock()
         if _same_dir(self.db_path.parent, DEFAULT_AGENT_DATA_DIR):
             harden_data_dir_acl(self.db_path.parent)
         self.init_db()
@@ -98,8 +100,7 @@ class AgentDatabase:
         )
         conn.row_factory = sqlite3.Row
         try:
-            # WAL mode and concurrency tuning
-            conn.execute("PRAGMA journal_mode=WAL;")
+            # Concurrency tuning (WAL mode is persistent and set once in init_db)
             conn.execute("PRAGMA synchronous=NORMAL;")
             conn.execute("PRAGMA foreign_keys=ON;")
             conn.execute("PRAGMA busy_timeout=5000;")
@@ -114,6 +115,7 @@ class AgentDatabase:
     def init_db(self) -> None:
         """Initializes the 4 tables defined in technical-specification.md Section 4.2."""
         with self.get_connection() as conn:
+            conn.execute("PRAGMA journal_mode=WAL;")
             # 1. cached_policy table (single active row id=1)
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS cached_policy (
@@ -142,6 +144,9 @@ class AgentDatabase:
             """)
             conn.execute("""
                 CREATE INDEX IF NOT EXISTS idx_event_queue_synced ON event_queue(synced);
+            """)
+            conn.execute("""
+                CREATE INDEX IF NOT EXISTS idx_event_queue_ts ON event_queue(ts);
             """)
 
             # 3. daily_usage_state table (monotonic clock tracking & anti-tampering)
@@ -186,6 +191,13 @@ class AgentDatabase:
                 conn.execute("ALTER TABLE device_credentials ADD COLUMN pinned_cert_fingerprint TEXT")
             if "revoked_at_utc" not in columns:
                 conn.execute("ALTER TABLE device_credentials ADD COLUMN revoked_at_utc TEXT")
+            usage_cols = {row["name"] for row in conn.execute("PRAGMA table_info(daily_usage_state)")}
+            if "bonus_sec" not in usage_cols:
+                conn.execute("ALTER TABLE daily_usage_state ADD COLUMN bonus_sec INTEGER NOT NULL DEFAULT 0")
+            if "manual_lock_active" not in usage_cols:
+                conn.execute("ALTER TABLE daily_usage_state ADD COLUMN manual_lock_active INTEGER NOT NULL DEFAULT 0")
+            if "last_server_sync_utc" not in usage_cols:
+                conn.execute("ALTER TABLE daily_usage_state ADD COLUMN last_server_sync_utc TEXT")
 
     # --- 0. Device Credentials Methods ---
     _CREDENTIAL_FIELDS = (
@@ -197,10 +209,11 @@ class AgentDatabase:
 
     @property
     def cipher(self):
-        if getattr(self, "_cipher", None) is None:
-            from agent.core.field_crypto import FieldCipher, load_or_create_key
-            self._cipher = FieldCipher(load_or_create_key(self.db_path.parent))
-        return self._cipher
+        with self._cipher_lock:
+            if getattr(self, "_cipher", None) is None:
+                from agent.core.field_crypto import FieldCipher, load_or_create_key
+                self._cipher = FieldCipher(load_or_create_key(self.db_path.parent))
+            return self._cipher
 
     def save_device_credentials(self, **fields: Any) -> None:
         """Upserts device credentials. Only the fields passed (and not None) are changed."""
@@ -242,7 +255,11 @@ class AgentDatabase:
             return None
         data = dict(row)
         for name in self._ENCRYPTED_FIELDS:
-            data[name] = self.cipher.decrypt(data.get(name))
+            try:
+                data[name] = self.cipher.decrypt(data.get(name))
+            except Exception as e:
+                logger.error("Failed decrypting credential field '%s' (corrupted key or DPAPI error): %s", name, e)
+                data[name] = ""
         return data
 
     def clear_device_credentials(self) -> None:
@@ -336,6 +353,7 @@ class AgentDatabase:
     def mark_events_synced(self, idempotency_keys: list[str]) -> int:
         if not idempotency_keys:
             return 0
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
         with self.get_connection() as conn:
             placeholders = ",".join("?" for _ in idempotency_keys)
             cursor = conn.execute(f"""
@@ -343,6 +361,8 @@ class AgentDatabase:
                 SET synced = 1
                 WHERE idempotency_key IN ({placeholders});
             """, idempotency_keys)
+            # Prune old synced rows (by local enqueue time) so local event_queue stays bounded
+            conn.execute("DELETE FROM event_queue WHERE synced = 1 AND created_at_utc < ?;", (cutoff,))
             return cursor.rowcount
 
     def purge_all_events(self) -> int:
@@ -394,26 +414,44 @@ class AgentDatabase:
                 return dict(row)
             return None
 
+    def get_latest_daily_usage(self) -> dict[str, Any] | None:
+        """Returns the most recent persisted daily_usage_state row (for cross-reboot rollback checks)."""
+        with self.get_connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM daily_usage_state ORDER BY date_local DESC, last_wall_clock_utc DESC LIMIT 1;"
+            ).fetchone()
+            return dict(row) if row else None
+
     def save_daily_usage(
         self,
         date_local: str,
         used_total_sec: int,
         category_used_json: str,
         last_monotonic_sec: float,
-        last_wall_clock_utc: str | None = None
+        last_wall_clock_utc: str | None = None,
+        bonus_sec: int = 0,
+        manual_lock_active: bool = False,
+        last_server_sync_utc: str | None = None,
     ) -> None:
         wall_clock = last_wall_clock_utc or datetime.now(timezone.utc).isoformat()
         with self.get_connection() as conn:
             conn.execute("""
                 INSERT INTO daily_usage_state (
-                    date_local, used_total_sec, category_used_json, last_monotonic_sec, last_wall_clock_utc
-                ) VALUES (?, ?, ?, ?, ?)
+                    date_local, used_total_sec, category_used_json, last_monotonic_sec,
+                    last_wall_clock_utc, bonus_sec, manual_lock_active, last_server_sync_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(date_local) DO UPDATE SET
                     used_total_sec = excluded.used_total_sec,
                     category_used_json = excluded.category_used_json,
                     last_monotonic_sec = excluded.last_monotonic_sec,
-                    last_wall_clock_utc = excluded.last_wall_clock_utc;
-            """, (date_local, used_total_sec, category_used_json, last_monotonic_sec, wall_clock))
+                    last_wall_clock_utc = excluded.last_wall_clock_utc,
+                    bonus_sec = excluded.bonus_sec,
+                    manual_lock_active = excluded.manual_lock_active,
+                    last_server_sync_utc = excluded.last_server_sync_utc;
+            """, (
+                date_local, used_total_sec, category_used_json, last_monotonic_sec,
+                wall_clock, int(bonus_sec), 1 if manual_lock_active else 0, last_server_sync_utc,
+            ))
 
     # --- 4. System Snapshot Methods ---
     def save_snapshot(self, snapshot_type: str, data_json: str, captured_at_utc: str | None = None) -> None:

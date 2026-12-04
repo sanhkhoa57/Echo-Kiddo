@@ -51,5 +51,16 @@
       </tbody>
     </table>
   </div>
+  {% if total_pages is defined and total_pages > 1 %}
+  <nav class="row follow-up-action no-print" aria-label="Phân trang nhật ký">
+    {% if page > 1 %}
+      <a class="btn btn-sm btn-quiet" href="/audit/view?page={{ page - 1 }}">Trang trước</a>
+    {% endif %}
+    <span class="small muted num">Trang {{ page }} / {{ total_pages }} ({{ total_entries }} bản ghi)</span>
+    {% if page < total_pages %}
+      <a class="btn btn-sm btn-quiet" href="/audit/view?page={{ page + 1 }}">Trang sau</a>
+    {% endif %}
+  </nav>
+  {% endif %}
 {% endif %}
 {% endblock %}

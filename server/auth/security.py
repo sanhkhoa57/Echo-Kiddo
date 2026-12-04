@@ -19,8 +19,20 @@ pwd_context = CryptContext(
     argon2__parallelism=4,
 )
 
-# 2. Secret keys from environment or secure defaults
-JWT_SECRET = os.getenv("OGK_JWT_SECRET", "ogk-insecure-dev-jwt-secret-replace-in-prod-32bytes!")
+# 2. Secret keys from environment or persisted local key file (never hardcoded in prod)
+_env_jwt_secret = os.getenv("OGK_JWT_SECRET")
+if _env_jwt_secret:
+    JWT_SECRET = _env_jwt_secret
+elif os.getenv("OGK_TESTING") == "1":
+    JWT_SECRET = "ogk-insecure-dev-jwt-secret-replace-in-prod-32bytes!"
+else:
+    _jwt_file = Path(os.getenv("OGK_JWT_SECRET_FILE", Path(__file__).resolve().parent.parent / "data" / "jwt.secret"))
+    if _jwt_file.exists():
+        JWT_SECRET = _jwt_file.read_text(encoding="utf-8").strip()
+    else:
+        JWT_SECRET = secrets.token_hex(32)
+        _jwt_file.parent.mkdir(parents=True, exist_ok=True)
+        _jwt_file.write_text(JWT_SECRET, encoding="utf-8")
 JWT_ALGORITHM = "HS256"
 DEVICE_TOKEN_EXPIRE_MINUTES = 15
 SESSION_COOKIE_EXPIRE_HOURS = 12
