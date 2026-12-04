@@ -329,6 +329,37 @@ def test_installer_sequence_stops_before_task_or_launch_when_acl_fails(tmp_path,
         assert (target / core.EXE_NAME).read_bytes() == b"MZold"
 
 
+@pytest.mark.parametrize("healthy_after_restart", [True, False])
+def test_failed_upgrade_restarts_registered_agent(tmp_path, monkeypatch, healthy_after_restart):
+    from agent import app_launcher
+
+    previous = _fake_app(tmp_path / "EchoKiddo", b"old")
+    payload = _fake_app(tmp_path / "payload", b"new")
+    calls = []
+    monkeypatch.setattr(core, "payload_source", lambda: (str(payload), True))
+    monkeypatch.setattr(core, "recorded_install_dir", lambda: str(previous))
+    monkeypatch.setattr(core, "agent_processes_alive", lambda: True)
+    monkeypatch.setattr(core, "stop_running_processes", lambda: calls.append("stopped") or 0)
+
+    def fail_copy(*args, **kwargs):
+        calls.append("copy")
+        raise RuntimeError("ACL thất bại")
+
+    monkeypatch.setattr(core, "install_payload", fail_copy)
+    monkeypatch.setattr(core, "restart_registered_agent", lambda: calls.append("restart") or healthy_after_restart)
+    events = []
+    app_launcher.run_install_sequence(str(previous), "https://127.0.0.1:8000", "", "",
+                                      "https://127.0.0.1:8000", lambda *args: events.append(args),
+                                      lambda seen: {})
+
+    assert calls == ["stopped", "copy", "restart"]
+    assert (previous / core.EXE_NAME).read_bytes() == b"MZold"
+    finish = [event for event in events if event[0] == "finish"]
+    assert len(finish) == 1 and finish[0][1] is False
+    expected = "đã hoạt động trở lại" if healthy_after_restart else "Chưa xác nhận được"
+    assert expected in finish[0][2]
+
+
 # ------------------------------------------------------------------ fast user switching
 def test_stale_tray_of_switched_away_user_does_not_count(monkeypatch):
     from agent.service.session_launcher import SessionAgentLauncher

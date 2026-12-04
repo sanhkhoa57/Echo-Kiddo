@@ -574,6 +574,9 @@ def test_batch_events_supports_postgresql_and_generic_dialects(test_app_and_db, 
 
 def test_websocket_command_dispatch_and_ack(test_app_and_db, monkeypatch):
     """Verify WebSocket realtime command dispatch and COMMAND_ACK handling."""
+    from datetime import datetime, timedelta, timezone
+
+    from server.models.audit_log import AuditLog
     client, SessionLocal = test_app_and_db
     from server.routers import ws as ws_router
     from server.services import command_hub as hub_module
@@ -596,9 +599,12 @@ def test_websocket_command_dispatch_and_ack(test_app_and_db, monkeypatch):
     child_id = child.id
     user_id = user.id
     db.close()
+    with SessionLocal.begin() as db:
+        db.add(Event(idempotency_key="pending-request", ts=datetime.now(timezone.utc).isoformat(),
+                     device_id=device_id, child_id=child_id, type="unlock_request", subject="time_request",
+                     duration_sec=900, policy_id="fixture"))
 
     from server.auth.security import create_jwt_token
-    from datetime import timedelta
     parent_token = create_jwt_token(
         data={"sub": user_id, "email": "parent_ws@example.com", "role": "parent"},
         expires_delta=timedelta(hours=1)
@@ -630,7 +636,15 @@ def test_websocket_command_dispatch_and_ack(test_app_and_db, monkeypatch):
             "command": "UNLOCK",
         }, headers=parent_headers)
         assert full.status_code == 503
-        pending = hub_module.command_hub.get_pending_commands(device_id)
+        purge = client.delete(f"/api/v1/privacy/children/{child_id}/events", headers=parent_headers)
+        assert purge.status_code == 503
+        approval = client.post(f"/api/v1/requests/{child_id}/approve", headers=parent_headers,
+                               json={"request_key": "pending-request"})
+        assert approval.status_code == 503
+        with SessionLocal() as db:
+            pending = hub_module.command_hub.get_pending_commands(device_id, db=db)
+            assert [event.type for event in db.query(Event).all()] == ["unlock_request"]
+            assert [entry.action for entry in db.query(AuditLog).all()] == ["COMMAND_LOCK_NOW"]
         assert [item["command_id"] for item in pending] == [command_id]
 
         # Agent sends back COMMAND_ACK
@@ -651,3 +665,19 @@ def test_websocket_command_dispatch_and_ack(test_app_and_db, monkeypatch):
         }, headers=dev_headers)
         assert hb_res.status_code == 200
         assert len(hb_res.json()["pending_commands"]) == 0
+
+    # A fresh hub has no active sockets, but heartbeat still replays the same signed command.
+    offline = client.post("/api/v1/commands", json={"child_id": child_id, "command": "PURGE_DATA"},
+                          headers=parent_headers)
+    assert offline.status_code == 200
+    offline_id = offline.json()["targets"][0]["command_id"]
+    from server.routers import heartbeat as heartbeat_router
+
+    monkeypatch.setattr(heartbeat_router, "command_hub", hub_module.CommandHub())
+    heartbeat = {"used_sec": 0, "local_utc": "2026-11-10T16:06:00Z", "monotonic_sec": 360, "policy_version": 1}
+    replay = client.post("/api/v1/heartbeat", json=heartbeat, headers=dev_headers)
+    assert replay.status_code == 200
+    assert [command["command_id"] for command in replay.json()["pending_commands"]] == [offline_id]
+    ack = client.post("/api/v1/heartbeat", json={**heartbeat, "acked_command_ids": [offline_id]}, headers=dev_headers)
+    assert ack.status_code == 200
+    assert ack.json()["pending_commands"] == []

@@ -51,15 +51,20 @@ async def agent_websocket_endpoint(
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
         return
 
-    # 2. Connect and register in CommandHub
-    await command_hub.connect(device_id, websocket)
+    def load_pending() -> list[dict]:
+        with SessionLocal() as db:
+            return command_hub.get_pending_commands(device_id, db=db)
 
     try:
+        # Register the socket, then replay pending commands from a short-lived DB session.
+        await command_hub.connect(device_id, websocket, load_pending)
         while True:
             msg = await websocket.receive_json()
-            msg_type = msg.get("msg_type")
-            if msg_type == "COMMAND_ACK":
-                await command_hub.handle_ack(device_id, msg)
+            command_id = msg.get("command_id")
+            if msg.get("msg_type") == "COMMAND_ACK" and isinstance(command_id, str):
+                with SessionLocal() as db:
+                    command_hub.ack_command_ids(device_id, [command_id], db=db)
+                    db.commit()
     except WebSocketDisconnect:
         await command_hub.disconnect(device_id, websocket)
     except Exception:

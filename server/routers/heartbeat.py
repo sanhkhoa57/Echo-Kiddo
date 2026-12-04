@@ -39,7 +39,7 @@ def handle_heartbeat(
 
     # Drop any commands the agent already executed via a previous heartbeat
     if payload.acked_command_ids:
-        command_hub.ack_command_ids(current_device.id, payload.acked_command_ids)
+        command_hub.ack_command_ids(current_device.id, payload.acked_command_ids, db=db)
 
     # Keep the agent's own screen-time counter (the authoritative F1 figure) for the dashboard.
     # In memory only: it is refreshed by the next heartbeat within 60s after a restart.
@@ -56,7 +56,7 @@ def handle_heartbeat(
     latest_version = policy.version if policy else 1
 
     # Pending commands in queue
-    pending = command_hub.get_pending_commands(current_device.id)
+    pending = command_hub.get_pending_commands(current_device.id, db=db)
 
     return HeartbeatResponse(
         server_utc=now_iso,

@@ -21,7 +21,7 @@ from server.services.policy_service import (
     ensure_policy_signature,
     update_policy_for_child,
 )
-from server.services.command_hub import CommandQueueFull, command_hub
+from server.services.command_hub import CommandQueueFull, CommandTargetUnavailable, command_hub
 
 router = APIRouter(prefix="/api/v1/policy", tags=["Policy"])
 logger = logging.getLogger(__name__)
@@ -89,9 +89,12 @@ async def update_child_policy(
                 device_id=dev.id,
                 command="POLICY_UPDATED",
                 params={"new_version": updated.version},
+                db=db,
             )
         except CommandQueueFull:
             # The saved policy version is already returned by the next heartbeat.
             logger.warning("Device %s will receive policy version %s on heartbeat", dev.id, updated.version)
+        except CommandTargetUnavailable:
+            continue  # The device was revoked after the policy was saved.
 
     return updated

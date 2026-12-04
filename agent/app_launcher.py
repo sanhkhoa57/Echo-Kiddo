@@ -244,10 +244,14 @@ def run_install_sequence(
     agent launch if payload staging or ACL hardening fails."""
     current = "check"
     client = None
+    restore_previous = False
+    previous_exe = None
     try:
         post("step", "check", "run", "")
         src, is_folder = core.payload_source()
         previous_dir = core.recorded_install_dir()
+        if previous_dir:
+            previous_exe = os.path.join(previous_dir, core.EXE_NAME)
         post("step", "check", "done", "")
 
         current = "pair"
@@ -266,6 +270,8 @@ def run_install_sequence(
 
         current = "stop"
         post("step", "stop", "run", "")
+        restore_previous = bool(previous_exe and os.path.isfile(previous_exe)
+                                and (core.agent_processes_alive() or core.query_agent_health()))
         stopped = core.stop_running_processes()
         if client is not None and stopped:
             core.commit_pairing(client)  # the old agent may have saved a token meanwhile
@@ -333,7 +339,17 @@ def run_install_sequence(
         post("finish", True, message, "Hoàn tất.")
     except Exception as exc:
         post("step", current, "fail", "lỗi")
-        post("finish", False, str(exc), f"Lỗi: {exc}")
+        message = str(exc)
+        if restore_previous and current in {"stop", "copy"}:
+            restored = False
+            if previous_exe and os.path.isfile(previous_exe):
+                try:
+                    restored = core.restart_registered_agent()
+                except OSError:
+                    pass
+            message += ("\nPhiên bản cũ đã hoạt động trở lại." if restored else
+                        "\nChưa xác nhận được phiên bản cũ đã hoạt động lại. Hãy kiểm tra bảo vệ trên thiết bị.")
+        post("finish", False, message, f"Lỗi: {message}")
 
 
 # ---------------------------------------------------------------------- installer window

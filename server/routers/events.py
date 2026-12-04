@@ -136,14 +136,12 @@ async def purge_child_events(
             action="PURGE_CHILD_DATA",
             old_value_json=f'{{"deleted_events_count": {deleted_count}}}',
         ))
-        db.commit()
-        for device_id in device_ids:
-            LIVE_USAGE.pop(device_id, None)
-
     await command_hub.send_commands(
         device_ids, "PURGE_DATA", {"deleted_at_utc": datetime.now(timezone.utc).isoformat()},
-        before_enqueue=purge_server_data,
+        db=db, before_enqueue=purge_server_data,
     )
+    for device_id in device_ids:
+        LIVE_USAGE.pop(device_id, None)
 
     return {
         "message": f"Đã xóa toàn bộ {deleted_count} sự kiện của trẻ trên máy chủ và đẩy lệnh xóa xuống thiết bị.",

@@ -9,6 +9,7 @@ from server.models.event import Event
 from server.models.audit_log import AuditLog
 from server.models.revoked_session import RevokedSession
 from server.models.account_profile import AccountProfile, AccountProfileDetails
+from server.models.pending_command import PendingCommand
 
 __all__ = [
     "Base",
@@ -22,4 +23,5 @@ __all__ = [
     "RevokedSession",
     "AccountProfile",
     "AccountProfileDetails",
+    "PendingCommand",
 ]

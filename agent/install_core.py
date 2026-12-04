@@ -744,6 +744,17 @@ def start_agent(exe: str) -> None:
     subprocess.Popen([exe, "agent"], cwd=os.path.dirname(exe), creationflags=_NO_WINDOW)
 
 
+def restart_registered_agent() -> bool:
+    """Restart the existing task after a failed upgrade and confirm local protection."""
+    if sys.platform != "win32" or not system_changes_allowed():
+        return False
+    if _schtasks("/Run", "/TN", TASK_NAME).returncode != 0:
+        return False
+    health = wait_for_agent(timeout_sec=8, on_update=lambda _: None, need_server=False)
+    return bool(health.get("tray_registered") and health.get("dns_proxy_running")
+                and not health.get("unprotected_halt"))
+
+
 def wait_for_agent(timeout_sec: float, on_update: Callable[[Dict], None],
                    need_server: bool = True) -> Dict:
     """Polls the agent's read-only GET_AGENT_HEALTH until the tray icon is confirmed and,

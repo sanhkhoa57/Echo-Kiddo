@@ -31,7 +31,7 @@ from server.routers import (
     family,
 )
 from server.auth.security import decode_jwt_token, verify_csrf_token
-from server.services.command_hub import CommandQueueFull
+from server.services.command_hub import CommandQueueFull, CommandTargetUnavailable
 
 
 async def retention_cleanup_worker():
@@ -84,6 +84,14 @@ async def command_queue_full_handler(request: Request, exc: CommandQueueFull):
     return JSONResponse(
         status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
         content={"detail": "Hàng đợi lệnh của thiết bị đã đầy. Hãy thử lại sau khi thiết bị đồng bộ."},
+    )
+
+
+@app.exception_handler(CommandTargetUnavailable)
+async def command_target_unavailable_handler(request: Request, exc: CommandTargetUnavailable):
+    return JSONResponse(
+        status_code=status.HTTP_409_CONFLICT,
+        content={"detail": "Thiết bị đích vừa bị gỡ hoặc thu hồi. Hãy tải lại danh sách thiết bị."},
     )
 
 

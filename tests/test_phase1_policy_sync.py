@@ -573,12 +573,14 @@ def test_cli_enroll_failure_and_argument_parsing(tmp_path, monkeypatch):
 
 # --------------------------------------------------------------------------- urgent command HMAC
 @pytest.mark.asyncio
-async def test_agent_verifies_urgent_command_signature():
+async def test_agent_verifies_urgent_command_signature(command_sessions):
     mgr = ScreenTimeManager()
     agent = AgentServerClient(server_url=SERVER_URL, device_id="d1", child_id="c1",
                               device_secret=policy_service.POLICY_SECRET, screen_time_mgr=mgr)
 
-    signed = await command_hub.send_command("dev-not-connected", "ADD_TIME_15M", {"bonus_seconds": 900})
+    sessions = command_sessions("dev-not-connected")
+    with sessions() as db:
+        signed = await command_hub.send_command("dev-not-connected", "ADD_TIME_15M", {"bonus_seconds": 900}, db=db)
     assert agent.verify_command_signature(signed) is True
     assert await agent.handle_command_envelope(signed) is True
     assert mgr.bonus_sec == 900
@@ -595,9 +597,9 @@ async def test_agent_verifies_urgent_command_signature():
 
     # A device holding a different key rejects the server's command
     stranger = AgentServerClient(server_url=SERVER_URL, device_secret="some-other-key", screen_time_mgr=ScreenTimeManager())
-    fresh = await command_hub.send_command("dev-not-connected", "LOCK_NOW", {})
+    with sessions() as db:
+        fresh = await command_hub.send_command("dev-not-connected", "LOCK_NOW", db=db)
     assert await stranger.handle_command_envelope(fresh) is False
-    command_hub.pending_commands.pop("dev-not-connected", None)
 
 
 # --------------------------------------------------------------------------- event subject

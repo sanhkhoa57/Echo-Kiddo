@@ -82,7 +82,7 @@ async def send_urgent_command(
     )
     db.add(audit)
     accepted = await command_hub.send_commands(
-        [dev.id for dev in devices], payload.command, payload.params, before_enqueue=db.commit,
+        [dev.id for dev in devices], payload.command, payload.params, db=db,
     )
 
     return {

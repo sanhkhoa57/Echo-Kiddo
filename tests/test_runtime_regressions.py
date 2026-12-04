@@ -225,7 +225,7 @@ async def test_lock_now_overrides_parent_pause_and_unlock_lifts_schedule_and_quo
 
 
 @pytest.mark.asyncio
-async def test_public_https_agent_receives_and_acknowledges_lock(tmp_path, monkeypatch):
+async def test_public_https_agent_receives_and_acknowledges_lock(tmp_path, monkeypatch, command_sessions):
     import ssl
     import websockets
     from scripts import setup_lab
@@ -243,7 +243,8 @@ async def test_public_https_agent_receives_and_acknowledges_lock(tmp_path, monke
     monkeypatch.setattr(AgentServerClient, "_ca_bundle", lambda self: None)
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.load_cert_chain(crt, key)
-    envelope = await CommandHub().send_command("test-device", "LOCK_NOW")
+    with command_sessions("test-device")() as db:
+        envelope = await CommandHub().send_command("test-device", "LOCK_NOW", db=db)
     acknowledgments = []
     lock = MagicMock()
 
@@ -265,7 +266,7 @@ async def test_public_https_agent_receives_and_acknowledges_lock(tmp_path, monke
 
 
 @pytest.mark.asyncio
-async def test_command_hub_flushes_pending_on_connect_and_guards_disconnect():
+async def test_command_hub_flushes_pending_on_connect_and_guards_disconnect(command_sessions):
     hub = CommandHub()
     sent_ws1 = []
     sent_ws2 = []
@@ -281,14 +282,21 @@ async def test_command_hub_flushes_pending_on_connect_and_guards_disconnect():
             self.bucket.append(payload)
 
     # Queue command while offline
-    queued = await hub.send_command("dev-1", "LOCK_NOW", {})
+    sessions = command_sessions("dev-1")
+
+    def load_pending():
+        with sessions() as db:
+            return hub.get_pending_commands("dev-1", db=db)
+
+    with sessions() as db:
+        queued = await hub.send_command("dev-1", "LOCK_NOW", db=db)
     ws1 = _WS(sent_ws1)
-    await hub.connect("dev-1", ws1)
+    await hub.connect("dev-1", ws1, load_pending)
     assert len(sent_ws1) == 1 and sent_ws1[0]["command_id"] == queued["command_id"]
 
     # Reconnect with ws2 before ws1 finishes disconnecting
     ws2 = _WS(sent_ws2)
-    await hub.connect("dev-1", ws2)
+    await hub.connect("dev-1", ws2, load_pending)
     await hub.disconnect("dev-1", ws1)
     # ws2 must STILL be active!
     assert hub.is_connected("dev-1") is True
@@ -349,7 +357,6 @@ def test_heartbeat_updates_policy_version_and_commands_report_realtime():
             assert cmd_res.status_code == 200
             targets = cmd_res.json()["targets"]
             assert len(targets) == 1 and targets[0]["realtime"] is False
-            command_hub.pending_commands.pop(dev_id, None)
     finally:
         app.dependency_overrides.clear()
         engine.dispose()

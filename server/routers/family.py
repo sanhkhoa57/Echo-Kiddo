@@ -6,6 +6,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import delete
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -15,6 +16,7 @@ from server.models.child import Child
 from server.models.database import get_db
 from server.models.device import Device
 from server.models.event import Event
+from server.models.pending_command import PendingCommand
 from server.models.user import User
 from server.routers.reports import (
     REQUEST_DENIED_ACTION,
@@ -107,9 +109,11 @@ async def revoke_device(
         action="DEVICE_REVOKED",
         old_value_json=json.dumps({"device_id": device.id, "device_name": device.device_name}),
     ))
+    db.flush()
+    db.execute(delete(PendingCommand).where(PendingCommand.device_id == device_id))
     db.commit()
     LIVE_USAGE.pop(device.id, None)
-    await command_hub.disconnect(device.id, close_code=1008, clear_pending=True)
+    await command_hub.disconnect(device.id, close_code=1008)
     return {"status": "REVOKED", "device_id": device.id}
 
 
@@ -155,22 +159,17 @@ async def approve_request(
         old_value_json=json.dumps({"request_key": req.idempotency_key, "requested_at": req.ts}),
         new_value_json=json.dumps({"command": "ADD_TIME_15M", "bonus_seconds": BONUS_SECONDS}),
     ))
-    def record_approval() -> None:
-        try:
-            db.commit()
-        except IntegrityError:
-            db.rollback()
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Yêu cầu này đã được duyệt trước đó.",
-            ) from None
-
     devices = db.query(Device).filter(Device.child_id == child.id, Device.token_revoked == 0).all()
     targets = [d for d in devices if d.id == req.device_id] or devices
-    accepted = await command_hub.send_commands(
-        [dev.id for dev in targets], "ADD_TIME_15M", {"bonus_seconds": BONUS_SECONDS},
-        before_enqueue=record_approval,
-    )
+    try:
+        accepted = await command_hub.send_commands(
+            [dev.id for dev in targets], "ADD_TIME_15M", {"bonus_seconds": BONUS_SECONDS}, db=db,
+        )
+    except IntegrityError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Yêu cầu này đã được duyệt trước đó.",
+        ) from None
     dispatched = [{"device_id": device_id, "command_id": cmd["command_id"]}
                   for device_id, cmd in accepted.items()]
 

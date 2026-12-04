@@ -145,45 +145,54 @@ def test_audit_api_redacts_secret_keys(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_full_command_queue_preserves_old_commands_and_other_targets(monkeypatch):
+async def test_full_command_queue_preserves_old_commands_and_other_targets(monkeypatch, command_sessions):
     from server.services import command_hub as hub_module
 
     monkeypatch.setattr(hub_module, "MAX_PENDING_COMMANDS_PER_DEVICE", 1)
     hub = CommandHub()
-    purge = await hub.send_command("offline", "PURGE_DATA")
+    sessions = command_sessions("available", "offline")
+    with sessions() as db:
+        purge = await hub.send_command("offline", "PURGE_DATA", db=db)
     committed = []
 
-    with pytest.raises(hub_module.CommandQueueFull):
-        await hub.send_commands(["available", "offline"], "LOCK_NOW", before_enqueue=lambda: committed.append(True))
+    restarted_hub = CommandHub()
+    with sessions() as db:
+        with pytest.raises(hub_module.CommandQueueFull):
+            await restarted_hub.send_commands(["available", "offline"], "LOCK_NOW", db=db,
+                                              before_enqueue=lambda: committed.append(True))
 
-    assert hub.get_pending_commands("offline") == [purge]
-    assert not hub.get_pending_commands("available")
-    assert not committed
+        assert restarted_hub.get_pending_commands("offline", db=db) == [purge]
+        assert not restarted_hub.get_pending_commands("available", db=db)
+        assert not committed
 
-    hub.ack_command_ids("offline", [purge["command_id"]])
-    sent = await hub.send_commands(["available", "offline"], "LOCK_NOW", before_enqueue=lambda: committed.append(True))
-    assert set(sent) == {"available", "offline"}
-    assert committed == [True]
+        assert restarted_hub.ack_command_ids("available", [purge["command_id"]], db=db) == 0
+        assert restarted_hub.ack_command_ids("offline", [purge["command_id"]], db=db) == 1
+        db.commit()
+        sent = await restarted_hub.send_commands(["available", "offline"], "LOCK_NOW", db=db,
+                                                   before_enqueue=lambda: committed.append(True))
+        assert set(sent) == {"available", "offline"}
+        assert committed == [True]
 
 
 @pytest.mark.asyncio
-async def test_command_hub_ack_ids_and_disconnect_closes_socket():
-    """ack_command_ids removes heartbeat-delivered commands; disconnect(device_id) closes WS and clears queue."""
+async def test_command_hub_ack_ids_and_disconnect_closes_socket(command_sessions):
+    """ACK removes delivered commands, and socket disconnect preserves undelivered commands."""
     hub = CommandHub()
     fake_ws = AsyncMock()
-    await hub.connect("dev_hub", fake_ws)
-    cmd = await hub.send_command("dev_hub", "ADD_TIME_15M", {"bonus_seconds": 900})
-    assert len(hub.get_pending_commands("dev_hub")) == 1
+    with command_sessions("dev_hub")() as db:
+        await hub.connect("dev_hub", fake_ws, lambda: hub.get_pending_commands("dev_hub", db=db))
+        cmd = await hub.send_command("dev_hub", "ADD_TIME_15M", {"bonus_seconds": 900}, db=db)
+        assert hub.get_pending_commands("dev_hub", db=db) == [cmd]
 
-    removed = hub.ack_command_ids("dev_hub", [cmd["command_id"]])
-    assert removed == 1
-    assert hub.get_pending_commands("dev_hub") == []
+        assert hub.ack_command_ids("dev_hub", [cmd["command_id"]], db=db) == 1
+        db.commit()
+        assert hub.get_pending_commands("dev_hub", db=db) == []
 
-    await hub.send_command("dev_hub", "LOCK_NOW", {})
-    await hub.disconnect("dev_hub", close_code=1008, clear_pending=True)
-    fake_ws.close.assert_awaited_once_with(code=1008)
-    assert hub.is_connected("dev_hub") is False
-    assert hub.get_pending_commands("dev_hub") == []
+        pending = await hub.send_command("dev_hub", "LOCK_NOW", db=db)
+        await hub.disconnect("dev_hub", close_code=1008)
+        fake_ws.close.assert_awaited_once_with(code=1008)
+        assert hub.is_connected("dev_hub") is False
+        assert hub.get_pending_commands("dev_hub", db=db) == [pending]
 
 
 def test_events_batch_deduplicates_duplicate_keys_within_same_batch(tmp_path):
