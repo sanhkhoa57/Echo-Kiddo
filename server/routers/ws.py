@@ -58,17 +58,31 @@ async def agent_websocket_endpoint(
                 return None
             return command_hub.get_pending_commands(device_id, db=db)
 
+    def can_deliver(command_id: str | None = None) -> bool | None:
+        with SessionLocal() as db:
+            return command_hub.can_deliver_command(device_id, command_id, db=db)
+
     try:
         # Register the socket, then replay pending commands from a short-lived DB session.
-        if not await command_hub.connect(device_id, websocket, load_pending):
+        if not await command_hub.connect(device_id, websocket, load_pending, can_deliver=can_deliver):
             return
         while True:
             msg = await websocket.receive_json()
+            if not command_hub.is_active_websocket(device_id, websocket):
+                return
             command_id = msg.get("command_id")
             if msg.get("msg_type") == "COMMAND_ACK" and isinstance(command_id, str):
                 with SessionLocal() as db:
-                    command_hub.ack_command_ids(device_id, [command_id], db=db)
-                    db.commit()
+                    device = db.get(Device, device_id)
+                    if device is None or device.token_revoked:
+                        await command_hub.disconnect(device_id, websocket, close_code=status.WS_1008_POLICY_VIOLATION)
+                        return
+                    if command_hub.ack_command_ids(device_id, [command_id], db=db, websocket=websocket):
+                        if command_hub.is_active_websocket(device_id, websocket):
+                            db.commit()
+                        else:
+                            db.rollback()
+                            return
     except WebSocketDisconnect:
         await command_hub.disconnect(device_id, websocket)
     except Exception:

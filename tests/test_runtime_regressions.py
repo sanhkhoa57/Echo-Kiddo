@@ -349,6 +349,126 @@ async def test_reconnect_delivers_pending_commands_before_live_commands(command_
 
 
 @pytest.mark.asyncio
+async def test_reconnect_waits_for_previous_socket_in_flight_send_before_replaying(command_sessions):
+    device_id = "reconnect-handover"
+    sessions = command_sessions(device_id)
+    hub = CommandHub()
+    old_send_started = asyncio.Event()
+    release_old_send = asyncio.Event()
+    events = []
+
+    def load_pending():
+        with sessions() as db:
+            return hub.get_pending_commands(device_id, db=db)
+
+    ws_old = AsyncMock()
+    ws_new = AsyncMock()
+
+    async def old_send(payload):
+        events.append(("old_send_start", payload["command"]))
+        old_send_started.set()
+        await release_old_send.wait()
+        events.append(("old_send_end", payload["command"]))
+
+    async def old_close(code=1000):
+        events.append(("old_close", code))
+
+    async def new_send(payload):
+        events.append(("new_send", payload["command"]))
+
+    ws_old.send_json.side_effect = old_send
+    ws_old.close.side_effect = old_close
+    ws_new.send_json.side_effect = new_send
+
+    await hub.connect(device_id, ws_old, load_pending)
+
+    async def dispatch_first():
+        with sessions() as db:
+            await hub.send_command(device_id, "LOCK_NOW", db=db)
+
+    dispatch_task = asyncio.create_task(dispatch_first())
+    await asyncio.wait_for(old_send_started.wait(), timeout=2)
+
+    reconnect_task = asyncio.create_task(hub.connect(device_id, ws_new, load_pending))
+    await asyncio.sleep(0.05)
+
+    # Neither ws_old.close nor ws_new replay may overlap ws_old's in-flight send_json
+    assert events == [("old_send_start", "LOCK_NOW")]
+
+    release_old_send.set()
+    await asyncio.gather(dispatch_task, reconnect_task)
+
+    assert events == [
+        ("old_send_start", "LOCK_NOW"),
+        ("old_send_end", "LOCK_NOW"),
+        ("old_close", 1000),
+        ("new_send", "LOCK_NOW"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_stale_websocket_ack_does_not_delete_pending_command_after_reconnect(command_sessions, monkeypatch):
+    from fastapi import WebSocketDisconnect
+    from server.routers import ws as ws_router
+
+    device_id = "stale-ack-device"
+    sessions = command_sessions(device_id)
+    hub = CommandHub()
+    with sessions() as db:
+        queued = await hub.send_command(device_id, "LOCK_NOW", db=db)
+
+    monkeypatch.setattr(ws_router, "SessionLocal", sessions)
+    monkeypatch.setattr(ws_router, "command_hub", hub)
+    monkeypatch.setattr(ws_router, "decode_jwt_token", lambda _: {"sub": device_id, "type": "device_access"})
+
+    old_waiting_recv = asyncio.Event()
+    new_waiting_recv = asyncio.Event()
+    old_inbox: asyncio.Queue = asyncio.Queue()
+    new_inbox: asyncio.Queue = asyncio.Queue()
+
+    def _make_socket(waiting_event: asyncio.Event, inbox: asyncio.Queue) -> AsyncMock:
+        sock = AsyncMock()
+        sock.query_params = {}
+        sock.headers = {"authorization": "Bearer fixture"}
+
+        async def recv():
+            waiting_event.set()
+            item = await inbox.get()
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        sock.receive_json.side_effect = recv
+        return sock
+
+    ws_old = _make_socket(old_waiting_recv, old_inbox)
+    ws_new = _make_socket(new_waiting_recv, new_inbox)
+
+    old_task = asyncio.create_task(ws_router.agent_websocket_endpoint(ws_old, device_id))
+    await asyncio.wait_for(old_waiting_recv.wait(), timeout=2)
+
+    new_task = asyncio.create_task(ws_router.agent_websocket_endpoint(ws_new, device_id))
+    await asyncio.wait_for(new_waiting_recv.wait(), timeout=2)
+    ws_old.close.assert_awaited_once_with(code=1000)
+
+    # Stale socket stays open momentarily and delivers an ACK: must NOT remove the command
+    await old_inbox.put({"msg_type": "COMMAND_ACK", "command_id": queued["command_id"]})
+    await old_inbox.put(WebSocketDisconnect(code=1000))
+    await asyncio.wait_for(old_task, timeout=2)
+
+    with sessions() as db:
+        assert hub.get_pending_commands(device_id, db=db) == [queued]
+
+    # Active socket delivers the ACK: now the command IS removed
+    await new_inbox.put({"msg_type": "COMMAND_ACK", "command_id": queued["command_id"]})
+    await new_inbox.put(WebSocketDisconnect(code=1000))
+    await asyncio.wait_for(new_task, timeout=2)
+
+    with sessions() as db:
+        assert hub.get_pending_commands(device_id, db=db) == []
+
+
+@pytest.mark.asyncio
 async def test_websocket_rechecks_device_revoked_during_registration(command_sessions, monkeypatch):
     from server.routers import ws as ws_router
 
@@ -375,6 +495,95 @@ async def test_websocket_rechecks_device_revoked_during_registration(command_ses
 
     socket.close.assert_awaited_once_with(code=1008)
     socket.send_json.assert_not_awaited()
+    socket.receive_json.assert_not_awaited()
+    assert not hub.is_connected(device_id)
+
+
+@pytest.mark.asyncio
+async def test_websocket_drops_loaded_queue_when_revoked_after_load_pending(command_sessions, monkeypatch):
+    from fastapi import WebSocketDisconnect
+    from threading import Event as ThreadEvent
+    from sqlalchemy import delete
+    from server.models.pending_command import PendingCommand
+    from server.routers import ws as ws_router
+
+    device_id = "revoked-after-load-pending"
+    sessions = command_sessions(device_id)
+    hub = CommandHub()
+    with sessions() as db:
+        await hub.send_command(device_id, "LOCK_NOW", db=db)
+
+    queue_loaded = ThreadEvent()
+    release_load = ThreadEvent()
+    real_get_pending = hub.get_pending_commands
+
+    def load_then_wait(dev_id: str, *, db):
+        rows = real_get_pending(dev_id, db=db)
+        assert len(rows) == 1
+        queue_loaded.set()
+        assert release_load.wait(timeout=5)
+        return rows
+
+    monkeypatch.setattr(ws_router, "SessionLocal", sessions)
+    monkeypatch.setattr(ws_router, "command_hub", hub)
+    monkeypatch.setattr(ws_router, "decode_jwt_token", lambda _: {"sub": device_id, "type": "device_access"})
+    monkeypatch.setattr(hub, "get_pending_commands", load_then_wait)
+
+    socket = AsyncMock()
+    socket.query_params = {}
+    socket.headers = {"authorization": "Bearer fixture"}
+    socket.receive_json.side_effect = WebSocketDisconnect(code=1000)
+
+    endpoint_task = asyncio.create_task(asyncio.to_thread(asyncio.run, ws_router.agent_websocket_endpoint(socket, device_id)))
+    assert await asyncio.to_thread(queue_loaded.wait, 5)
+
+    # Device is revoked in DB after load_pending read the snapshot, before disconnect() runs
+    with sessions.begin() as db:
+        db.get(Device, device_id).token_revoked = 1
+        db.execute(delete(PendingCommand).where(PendingCommand.device_id == device_id))
+    release_load.set()
+
+    await asyncio.wait_for(endpoint_task, timeout=5)
+
+    socket.close.assert_awaited_once_with(code=1008)
+    socket.send_json.assert_not_awaited()
+    socket.receive_json.assert_not_awaited()
+    assert not hub.is_connected(device_id)
+
+
+@pytest.mark.asyncio
+async def test_websocket_stops_mid_drain_when_revoked_between_payloads(command_sessions, monkeypatch):
+    from fastapi import WebSocketDisconnect
+    from server.routers import ws as ws_router
+
+    device_id = "revoked-mid-drain"
+    sessions = command_sessions(device_id)
+    hub = CommandHub()
+    with sessions() as db:
+        await hub.send_command(device_id, "LOCK_NOW", db=db)
+        await hub.send_command(device_id, "PURGE_DATA", db=db)
+
+    monkeypatch.setattr(ws_router, "SessionLocal", sessions)
+    monkeypatch.setattr(ws_router, "command_hub", hub)
+    monkeypatch.setattr(ws_router, "decode_jwt_token", lambda _: {"sub": device_id, "type": "device_access"})
+
+    sent_commands = []
+
+    async def revoke_after_first_send(payload):
+        sent_commands.append(payload["command"])
+        with sessions.begin() as db:
+            db.get(Device, device_id).token_revoked = 1
+
+    socket = AsyncMock()
+    socket.query_params = {}
+    socket.headers = {"authorization": "Bearer fixture"}
+    socket.send_json.side_effect = revoke_after_first_send
+    socket.receive_json.side_effect = WebSocketDisconnect(code=1000)
+
+    await ws_router.agent_websocket_endpoint(socket, device_id)
+
+    assert sent_commands == ["LOCK_NOW"]
+    socket.close.assert_awaited_once_with(code=1008)
     socket.receive_json.assert_not_awaited()
     assert not hub.is_connected(device_id)
 

@@ -1,6 +1,6 @@
 """Alembic environment cho OGK Server."""
 from alembic import context
-from sqlalchemy import pool
+from sqlalchemy import event
 
 import server.models  # noqa: F401  (đăng ký toàn bộ model vào metadata)
 from server.models.base import Base
@@ -12,7 +12,7 @@ target_metadata = Base.metadata
 
 def run_migrations_offline() -> None:
     context.configure(url=DATABASE_URL, target_metadata=target_metadata,
-                      literal_binds=True, render_as_batch=True)
+                      literal_binds=True, render_as_batch=True, transactional_ddl=True)
     with context.begin_transaction():
         context.run_migrations()
 
@@ -20,11 +20,28 @@ def run_migrations_offline() -> None:
 def run_migrations_online() -> None:
     url = config.attributes.get("url") or DATABASE_URL
     engine = create_ogk_engine(url)
-    with engine.connect() as connection:
-        context.configure(connection=connection, target_metadata=target_metadata,
-                          render_as_batch=True)  # SQLite cần batch cho ALTER
-        with context.begin_transaction():
-            context.run_migrations()
+    if engine.dialect.name == "sqlite":
+        @event.listens_for(engine, "connect")
+        def _disable_pysqlite_autocommit(dbapi_connection, connection_record):
+            dbapi_connection.isolation_level = None
+
+        @event.listens_for(engine, "begin")
+        def _emit_begin(conn):
+            conn.exec_driver_sql("BEGIN")
+
+    try:
+        with engine.connect() as connection:
+            context.configure(
+                connection=connection,
+                target_metadata=target_metadata,
+                render_as_batch=True,
+                transactional_ddl=True,
+            )
+            with connection.begin():
+                with context.begin_transaction():
+                    context.run_migrations()
+    finally:
+        engine.dispose()
 
 
 if context.is_offline_mode():
