@@ -77,11 +77,8 @@ async def agent_websocket_endpoint(
                     if device is None or device.token_revoked:
                         await command_hub.disconnect(device_id, websocket, close_code=status.WS_1008_POLICY_VIOLATION)
                         return
-                    if command_hub.ack_command_ids(device_id, [command_id], db=db, websocket=websocket):
-                        if command_hub.is_active_websocket(device_id, websocket):
-                            db.commit()
-                        else:
-                            db.rollback()
+                    if not await command_hub.ack_websocket_command(device_id, websocket, command_id, db=db):
+                        if not command_hub.is_active_websocket(device_id, websocket):
                             return
     except WebSocketDisconnect:
         await command_hub.disconnect(device_id, websocket)

@@ -30,11 +30,34 @@ class CommandTargetUnavailable(Exception):
     """A target was removed or revoked before the command could be queued."""
 
 
+class _DeviceGate:
+    """Loop-agnostic, cancellation-safe mutex shared across coroutines and threads."""
+
+    def __init__(self) -> None:
+        self._lock = Lock()
+
+    async def __aenter__(self) -> None:
+        if self._lock.acquire(blocking=False):
+            return
+        fut = asyncio.get_running_loop().run_in_executor(None, self._lock.acquire)
+        try:
+            await asyncio.shield(fut)
+        except asyncio.CancelledError:
+            fut.add_done_callback(
+                lambda f: self._lock.release() if not f.cancelled() and f.exception() is None else None
+            )
+            raise
+
+    async def __aexit__(self, exc_type, exc, tb) -> None:
+        self._lock.release()
+
+
 @dataclass
 class DeviceConnection:
     websocket: WebSocket
     load_pending: Callable[[], list[dict[str, Any]] | None]
     can_deliver: Callable[[str | None], bool | None] | None = None
+    generation: int = 0
     send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     sent_ids: set[str] = field(default_factory=set)
     active: bool = True
@@ -46,8 +69,27 @@ class CommandHub:
     def __init__(self):
         # device_id -> active WebSocket connection
         self._connections: dict[str, DeviceConnection] = {}
+        self._send_gates: dict[str, _DeviceGate] = {}
+        self._ack_gates: dict[str, _DeviceGate] = {}
+        self._generation = 0
         # Only the live sockets are process-local. The DB holds the command queue.
         self._lock = Lock()
+
+    def _get_send_gate(self, device_id: str) -> _DeviceGate:
+        with self._lock:
+            gate = self._send_gates.get(device_id)
+            if gate is None:
+                gate = _DeviceGate()
+                self._send_gates[device_id] = gate
+            return gate
+
+    def _get_ack_gate(self, device_id: str) -> _DeviceGate:
+        with self._lock:
+            gate = self._ack_gates.get(device_id)
+            if gate is None:
+                gate = _DeviceGate()
+                self._ack_gates[device_id] = gate
+            return gate
 
     async def connect(
         self,
@@ -58,16 +100,25 @@ class CommandHub:
         can_deliver: Callable[[str | None], bool | None] | None = None,
     ) -> bool:
         await websocket.accept()
-        connection = DeviceConnection(websocket, load_pending, can_deliver=can_deliver)
+        with self._lock:
+            self._generation += 1
+            connection = DeviceConnection(
+                websocket,
+                load_pending,
+                can_deliver=can_deliver,
+                generation=self._generation,
+            )
         async with connection.send_lock:
-            with self._lock:
-                previous = self._connections.get(device_id)
-                if previous is not None:
-                    previous.active = False
-                self._connections[device_id] = connection
+            async with self._get_ack_gate(device_id):
+                with self._lock:
+                    previous = self._connections.get(device_id)
+                    if previous is not None:
+                        previous.active = False
+                    self._connections[device_id] = connection
             if previous is not None and previous.websocket is not websocket:
                 async with previous.send_lock:
-                    await self._close(previous.websocket, 1000)
+                    async with self._get_send_gate(device_id):
+                        await self._close(previous.websocket, 1000)
             return await self._drain_locked(device_id, connection)
 
     async def disconnect(
@@ -78,16 +129,40 @@ class CommandHub:
         close_code: int | None = None,
     ) -> None:
         closing_conn: DeviceConnection | None = None
-        with self._lock:
-            current = self._connections.get(device_id)
-            if current is not None and (websocket is None or current.websocket is websocket):
-                current.active = False
-                del self._connections[device_id]
-                if websocket is None or close_code is not None:
-                    closing_conn = current
+        async with self._get_ack_gate(device_id):
+            with self._lock:
+                current = self._connections.get(device_id)
+                if current is not None and (websocket is None or current.websocket is websocket):
+                    current.active = False
+                    del self._connections[device_id]
+                    if websocket is None or close_code is not None:
+                        closing_conn = current
         if closing_conn is not None:
             async with closing_conn.send_lock:
-                await self._close(closing_conn.websocket, close_code if close_code is not None else 1008)
+                async with self._get_send_gate(device_id):
+                    await self._close(closing_conn.websocket, close_code if close_code is not None else 1008)
+
+    async def revoke_device(self, device: Device, *, db: Session) -> None:
+        """Serialize device revocation and queue purge with in-flight command sends."""
+        device_id = device.id
+        async with self._get_send_gate(device_id):
+            try:
+                device.token_revoked = 1
+                device.refresh_token_hash = None
+                db.flush()
+                db.execute(delete(PendingCommand).where(PendingCommand.device_id == device_id))
+                async with self._get_ack_gate(device_id):
+                    # Keep the live socket registered until revocation is durable.
+                    db.commit()
+                    with self._lock:
+                        closing_conn = self._connections.pop(device_id, None)
+                        if closing_conn is not None:
+                            closing_conn.active = False
+            except (Exception, asyncio.CancelledError):
+                db.rollback()
+                raise
+            if closing_conn is not None:
+                await self._close(closing_conn.websocket, 1008)
 
     @staticmethod
     async def _close(websocket: WebSocket, code: int) -> None:
@@ -187,11 +262,17 @@ class CommandHub:
             "signature": sig,
         }
 
-    def _evict(self, device_id: str, connection: DeviceConnection) -> None:
-        with self._lock:
-            connection.active = False
-            if self._connections.get(device_id) is connection:
-                del self._connections[device_id]
+    async def _evict_under_ack_gate(self, device_id: str, connection: DeviceConnection) -> None:
+        async with self._get_ack_gate(device_id):
+            with self._lock:
+                connection.active = False
+                if self._connections.get(device_id) is connection:
+                    del self._connections[device_id]
+
+    async def _evict_and_close(self, device_id: str, connection: DeviceConnection, code: int) -> None:
+        async with self._get_send_gate(device_id):
+            await self._evict_under_ack_gate(device_id, connection)
+            await self._close(connection.websocket, code)
 
     def _is_current(self, device_id: str, connection: DeviceConnection) -> bool:
         with self._lock:
@@ -213,8 +294,7 @@ class CommandHub:
         try:
             pending = connection.load_pending()
             if pending is None:
-                self._evict(device_id, connection)
-                await self._close(connection.websocket, 1008)
+                await self._evict_and_close(device_id, connection, 1008)
                 return False
             connection.sent_ids.intersection_update(command["command_id"] for command in pending)
             for payload in pending:
@@ -226,22 +306,64 @@ class CommandHub:
                 if connection.can_deliver is not None:
                     allowed = connection.can_deliver(command_id)
                     if allowed is None:
-                        self._evict(device_id, connection)
-                        await self._close(connection.websocket, 1008)
+                        await self._evict_and_close(device_id, connection, 1008)
                         return False
                     if not allowed:
                         continue
-                await asyncio.wait_for(connection.websocket.send_json(payload), timeout=WS_SEND_TIMEOUT_SEC)
-                connection.sent_ids.add(command_id)
+                async with self._get_send_gate(device_id):
+                    if not self._is_current(device_id, connection):
+                        return False
+                    if connection.can_deliver is not None:
+                        allowed = connection.can_deliver(command_id)
+                        if allowed is None:
+                            await self._evict_under_ack_gate(device_id, connection)
+                            await self._close(connection.websocket, 1008)
+                            return False
+                        if not allowed:
+                            continue
+                    await asyncio.wait_for(connection.websocket.send_json(payload), timeout=WS_SEND_TIMEOUT_SEC)
+                    connection.sent_ids.add(command_id)
             if not pending and connection.can_deliver is not None and connection.can_deliver(None) is None:
-                self._evict(device_id, connection)
-                await self._close(connection.websocket, 1008)
+                await self._evict_and_close(device_id, connection, 1008)
                 return False
         except Exception:
-            self._evict(device_id, connection)
-            await self._close(connection.websocket, 1011)
+            await self._evict_and_close(device_id, connection, 1011)
             return False
         return self._is_current(device_id, connection)
+
+    async def ack_websocket_command(
+        self,
+        device_id: str,
+        websocket: WebSocket,
+        command_id: str,
+        *,
+        db: Session,
+    ) -> bool:
+        """Delete and atomically commit a WebSocket ACK only if this socket generation stays active."""
+        with self._lock:
+            current = self._connections.get(device_id)
+            if current is None or not current.active or current.websocket is not websocket:
+                return False
+            expected_generation = current.generation
+
+        if not self.ack_command_ids(device_id, [command_id], db=db, websocket=websocket):
+            db.rollback()
+            return False
+
+        async with self._get_ack_gate(device_id):
+            with self._lock:
+                current = self._connections.get(device_id)
+                still_current = (
+                    current is not None
+                    and current.active
+                    and current.websocket is websocket
+                    and current.generation == expected_generation
+                )
+            if not still_current:
+                db.rollback()
+                return False
+            db.commit()
+            return True
 
     def ack_command_ids(
         self,

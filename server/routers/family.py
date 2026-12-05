@@ -6,7 +6,6 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import delete
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -16,7 +15,6 @@ from server.models.child import Child
 from server.models.database import get_db
 from server.models.device import Device
 from server.models.event import Event
-from server.models.pending_command import PendingCommand
 from server.models.user import User
 from server.routers.reports import (
     REQUEST_DENIED_ACTION,
@@ -99,8 +97,6 @@ async def revoke_device(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Thiết bị không tồn tại.")
     child = get_child_for_parent(device.child_id, db, current_user)  # anti-IDOR
 
-    device.token_revoked = 1
-    device.refresh_token_hash = None
     db.add(AuditLog(
         actor_id=current_user.id,
         actor_role=current_user.role,
@@ -109,11 +105,8 @@ async def revoke_device(
         action="DEVICE_REVOKED",
         old_value_json=json.dumps({"device_id": device.id, "device_name": device.device_name}),
     ))
-    db.flush()
-    db.execute(delete(PendingCommand).where(PendingCommand.device_id == device_id))
-    db.commit()
+    await command_hub.revoke_device(device, db=db)
     LIVE_USAGE.pop(device.id, None)
-    await command_hub.disconnect(device.id, close_code=1008)
     return {"status": "REVOKED", "device_id": device.id}
 
 

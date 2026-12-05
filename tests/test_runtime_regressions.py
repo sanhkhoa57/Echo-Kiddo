@@ -588,6 +588,343 @@ async def test_websocket_stops_mid_drain_when_revoked_between_payloads(command_s
     assert not hub.is_connected(device_id)
 
 
+@pytest.mark.asyncio
+async def test_stale_ack_commit_serialized_with_reconnect_preserves_queue(command_sessions, monkeypatch):
+    import time
+    from fastapi import WebSocketDisconnect
+    from sqlalchemy import event
+    from threading import Event as ThreadEvent
+    from server.routers import ws as ws_router
+
+    device_id = "ack-commit-race"
+    sessions = command_sessions(device_id)
+    hub = CommandHub()
+    with sessions() as db:
+        queued = await hub.send_command(device_id, "LOCK_NOW", db=db)
+
+    monkeypatch.setattr(ws_router, "SessionLocal", sessions)
+    monkeypatch.setattr(ws_router, "command_hub", hub)
+    monkeypatch.setattr(ws_router, "decode_jwt_token", lambda _: {"sub": device_id, "type": "device_access"})
+
+    old_waiting_recv = ThreadEvent()
+    in_before_commit = ThreadEvent()
+    reconnect_started = ThreadEvent()
+    old_inbox = []
+    old_inbox_ready = ThreadEvent()
+
+    ws_old = AsyncMock()
+    ws_old.query_params = {}
+    ws_old.headers = {"authorization": "Bearer fixture"}
+
+    async def old_recv():
+        old_waiting_recv.set()
+        await asyncio.to_thread(old_inbox_ready.wait, 5)
+        old_inbox_ready.clear()
+        item = old_inbox.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    ws_old.receive_json.side_effect = old_recv
+
+    # Part 1: Pause right after DELETE (before commit), let ws_new reconnect completely, then resume ws_old.
+    delete_paused = ThreadEvent()
+    release_after_reconnect = ThreadEvent()
+    paused_once = False
+
+    @event.listens_for(sessions.kw["bind"], "after_cursor_execute")
+    def _pause_after_delete(conn, cursor, statement, parameters, context, executemany):
+        nonlocal paused_once
+        if not paused_once and statement.lstrip().upper().startswith("DELETE FROM PENDING_COMMANDS"):
+            paused_once = True
+            delete_paused.set()
+            assert release_after_reconnect.wait(timeout=5)
+
+    old_task = asyncio.create_task(asyncio.to_thread(asyncio.run, ws_router.agent_websocket_endpoint(ws_old, device_id)))
+    assert await asyncio.to_thread(old_waiting_recv.wait, 5)
+
+    old_inbox.append({"msg_type": "COMMAND_ACK", "command_id": queued["command_id"]})
+    old_inbox.append(WebSocketDisconnect(code=1000))
+    old_inbox_ready.set()
+    assert await asyncio.to_thread(delete_paused.wait, 5)
+
+    new_waiting_recv = asyncio.Event()
+    new_inbox: asyncio.Queue = asyncio.Queue()
+    replayed_to_ws2 = []
+
+    ws_2 = AsyncMock()
+    ws_2.query_params = {}
+    ws_2.headers = {"authorization": "Bearer fixture"}
+
+    async def ws2_send(payload):
+        replayed_to_ws2.append(payload["command_id"])
+
+    async def ws2_recv():
+        new_waiting_recv.set()
+        item = await new_inbox.get()
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    ws_2.send_json.side_effect = ws2_send
+    ws_2.receive_json.side_effect = ws2_recv
+
+    ws2_task = asyncio.create_task(ws_router.agent_websocket_endpoint(ws_2, device_id))
+    await asyncio.wait_for(new_waiting_recv.wait(), timeout=2)
+    assert replayed_to_ws2 == [queued["command_id"]]
+
+    release_after_reconnect.set()
+    await asyncio.wait_for(old_task, timeout=5)
+
+    # Stale ACK must have rolled back; command remains until ws_2 ACKs or another handover occurs
+    with sessions() as db:
+        assert hub.get_pending_commands(device_id, db=db) == [queued]
+
+    # Part 2: Pause ws_2 inside SQLAlchemy `before_commit` (after unlocked checks, right before SQLite COMMIT)
+    # while ws_3 initiates reconnect concurrently: reconnect must not replay stale state and lose the command.
+    commit_hook_fired = False
+
+    @event.listens_for(sessions, "before_commit")
+    def _pause_in_before_commit(session):
+        nonlocal commit_hook_fired
+        if not commit_hook_fired:
+            commit_hook_fired = True
+            in_before_commit.set()
+            assert reconnect_started.wait(timeout=5)
+            time.sleep(0.05)
+
+    ws2_thread_inbox = [
+        {"msg_type": "COMMAND_ACK", "command_id": queued["command_id"]},
+        WebSocketDisconnect(code=1000),
+    ]
+    await new_inbox.put(WebSocketDisconnect(code=1000))
+    await asyncio.wait_for(ws2_task, timeout=2)
+
+    ws_2b = AsyncMock()
+    ws_2b.query_params = {}
+    ws_2b.headers = {"authorization": "Bearer fixture"}
+    ws2b_ready = ThreadEvent()
+
+    async def ws2b_recv():
+        ws2b_ready.set()
+        item = ws2_thread_inbox.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    ws_2b.receive_json.side_effect = ws2b_recv
+    ws2b_task = asyncio.create_task(
+        asyncio.to_thread(asyncio.run, ws_router.agent_websocket_endpoint(ws_2b, device_id))
+    )
+    assert await asyncio.to_thread(in_before_commit.wait, 5)
+
+    replayed_to_ws3 = []
+    ws3_waiting = asyncio.Event()
+    ws3_inbox: asyncio.Queue = asyncio.Queue()
+    ws_3 = AsyncMock()
+    ws_3.query_params = {}
+    ws_3.headers = {"authorization": "Bearer fixture"}
+    ws_3.send_json.side_effect = lambda payload: replayed_to_ws3.append(payload["command_id"])
+
+    async def ws3_recv():
+        ws3_waiting.set()
+        item = await ws3_inbox.get()
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    ws_3.receive_json.side_effect = ws3_recv
+    ws3_task = asyncio.create_task(ws_router.agent_websocket_endpoint(ws_3, device_id))
+    reconnect_started.set()
+
+    await asyncio.wait_for(ws2b_task, timeout=5)
+    await asyncio.wait_for(ws3_waiting.wait(), timeout=5)
+    await ws3_inbox.put(WebSocketDisconnect(code=1000))
+    await asyncio.wait_for(ws3_task, timeout=2)
+
+    event.remove(sessions.kw["bind"], "after_cursor_execute", _pause_after_delete)
+    event.remove(sessions, "before_commit", _pause_in_before_commit)
+
+    with sessions() as db:
+        remaining_ids = [c["command_id"] for c in hub.get_pending_commands(device_id, db=db)]
+    # Invariant: ws_3 must never replay a command that ws_2b's concurrent commit deleted from DB
+    assert replayed_to_ws3 == remaining_ids
+
+
+@pytest.mark.asyncio
+async def test_revoke_serialized_between_can_deliver_and_send_json_blocks_delivery(command_sessions, monkeypatch):
+    from fastapi import WebSocketDisconnect
+    from starlette.requests import Request
+    from threading import Event as ThreadEvent
+    from server.routers import family as family_router
+    from server.routers import ws as ws_router
+
+    device_id = "revoke-between-check-and-send"
+    sessions = command_sessions(device_id)
+    hub = CommandHub()
+    with sessions() as db:
+        await hub.send_command(device_id, "LOCK_NOW", db=db)
+        parent = db.query(User).first()
+        parent_id = parent.id
+
+    checked_deliverable = ThreadEvent()
+    release_sender = ThreadEvent()
+    real_can_deliver = hub.can_deliver_command
+    paused_once = False
+
+    def pause_after_can_deliver(dev_id: str, command_id: str | None = None, *, db):
+        nonlocal paused_once
+        allowed = real_can_deliver(dev_id, command_id, db=db)
+        if allowed is True and command_id is not None and not paused_once:
+            paused_once = True
+            checked_deliverable.set()
+            assert release_sender.wait(timeout=5)
+        return allowed
+
+    monkeypatch.setattr(ws_router, "SessionLocal", sessions)
+    monkeypatch.setattr(ws_router, "command_hub", hub)
+    monkeypatch.setattr(family_router, "command_hub", hub)
+    monkeypatch.setattr(ws_router, "decode_jwt_token", lambda _: {"sub": device_id, "type": "device_access"})
+    monkeypatch.setattr(hub, "can_deliver_command", pause_after_can_deliver)
+
+    socket = AsyncMock()
+    socket.query_params = {}
+    socket.headers = {"authorization": "Bearer fixture"}
+    socket.receive_json.side_effect = WebSocketDisconnect(code=1000)
+
+    endpoint_task = asyncio.create_task(
+        asyncio.to_thread(asyncio.run, ws_router.agent_websocket_endpoint(socket, device_id))
+    )
+    assert await asyncio.to_thread(checked_deliverable.wait, 5)
+
+    # Execute real revoke_device while sender is paused right after can_deliver() and before send_json()
+    fake_request = Request({"type": "http", "client": ("127.0.0.1", 12345), "headers": []})
+    with sessions() as revoke_db:
+        current_user = revoke_db.get(User, parent_id)
+        revoke_task = asyncio.create_task(
+            family_router.revoke_device(
+                device_id=device_id,
+                request=fake_request,
+                current_user=current_user,
+                db=revoke_db,
+            )
+        )
+        await asyncio.wait({revoke_task}, timeout=0.2)
+        release_sender.set()
+        await asyncio.wait_for(revoke_task, timeout=5)
+
+    await asyncio.wait_for(endpoint_task, timeout=5)
+
+    socket.send_json.assert_not_awaited()
+    socket.close.assert_awaited_once_with(code=1008)
+    assert not hub.is_connected(device_id)
+
+
+@pytest.mark.asyncio
+async def test_revoke_waits_for_in_flight_send_then_closes_before_next_command(command_sessions, monkeypatch):
+    from fastapi import WebSocketDisconnect
+    from starlette.requests import Request
+    from server.routers import family as family_router
+    from server.routers import ws as ws_router
+
+    device_id = "revoke-during-in-flight-send"
+    sessions = command_sessions(device_id)
+    hub = CommandHub()
+    with sessions() as db:
+        await hub.send_command(device_id, "LOCK_NOW", db=db)
+        await hub.send_command(device_id, "PURGE_DATA", db=db)
+        parent_id = db.query(User).first().id
+
+    monkeypatch.setattr(ws_router, "SessionLocal", sessions)
+    monkeypatch.setattr(ws_router, "command_hub", hub)
+    monkeypatch.setattr(family_router, "command_hub", hub)
+    monkeypatch.setattr(ws_router, "decode_jwt_token", lambda _: {"sub": device_id, "type": "device_access"})
+
+    send_in_flight = asyncio.Event()
+    release_send = asyncio.Event()
+    timeline = []
+
+    socket = AsyncMock()
+    socket.query_params = {}
+    socket.headers = {"authorization": "Bearer fixture"}
+    socket.receive_json.side_effect = WebSocketDisconnect(code=1000)
+
+    async def tracked_send(payload):
+        timeline.append(("send_start", payload["command"]))
+        send_in_flight.set()
+        await release_send.wait()
+        with sessions() as check_db:
+            # While in-flight send finishes, revoke must not have committed yet
+            assert check_db.get(Device, device_id).token_revoked == 0
+        timeline.append(("send_end", payload["command"]))
+
+    async def tracked_close(code=1008):
+        timeline.append(("close", code))
+
+    socket.send_json.side_effect = tracked_send
+    socket.close.side_effect = tracked_close
+
+    endpoint_task = asyncio.create_task(ws_router.agent_websocket_endpoint(socket, device_id))
+    await asyncio.wait_for(send_in_flight.wait(), timeout=2)
+
+    fake_request = Request({"type": "http", "client": ("127.0.0.1", 12345), "headers": []})
+    with sessions() as revoke_db:
+        current_user = revoke_db.get(User, parent_id)
+        revoke_task = asyncio.create_task(
+            family_router.revoke_device(
+                device_id=device_id,
+                request=fake_request,
+                current_user=current_user,
+                db=revoke_db,
+            )
+        )
+        await asyncio.sleep(0.05)
+        assert not revoke_task.done()
+        release_send.set()
+        await asyncio.wait_for(revoke_task, timeout=5)
+
+    await asyncio.wait_for(endpoint_task, timeout=5)
+
+    assert timeline == [
+        ("send_start", "LOCK_NOW"),
+        ("send_end", "LOCK_NOW"),
+        ("close", 1008),
+    ]
+    with sessions() as check_db:
+        assert check_db.get(Device, device_id).token_revoked == 1
+        assert hub.get_pending_commands(device_id, db=check_db) == []
+
+
+@pytest.mark.asyncio
+async def test_failed_revocation_preserves_connection_and_pending_commands(command_sessions, monkeypatch):
+    device_id = "failed-revoke"
+    sessions = command_sessions(device_id)
+    hub = CommandHub()
+    websocket = AsyncMock()
+
+    def load_pending():
+        with sessions() as db:
+            return hub.get_pending_commands(device_id, db=db)
+
+    with sessions() as db:
+        pending = await hub.send_command(device_id, "LOCK_NOW", db=db)
+    assert await hub.connect(device_id, websocket, load_pending)
+
+    with sessions() as db:
+        device = db.get(Device, device_id)
+        monkeypatch.setattr(db, "commit", MagicMock(side_effect=RuntimeError("storage error")))
+        with pytest.raises(RuntimeError, match="storage error"):
+            await hub.revoke_device(device, db=db)
+
+    assert hub.is_active_websocket(device_id, websocket)
+    websocket.close.assert_not_awaited()
+    with sessions() as db:
+        assert db.get(Device, device_id).token_revoked == 0
+        assert hub.get_pending_commands(device_id, db=db) == [pending]
+        latest = await hub.send_command(device_id, "UNLOCK", db=db)
+    websocket.send_json.assert_awaited_with(latest)
+
+
 def test_concurrent_writers_respect_sqlite_queue_capacity(command_sessions, monkeypatch):
     from server.services import command_hub as hub_module
 
