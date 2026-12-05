@@ -15,8 +15,10 @@ import os
 import socket
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from unittest.mock import MagicMock
+from threading import Barrier
+from unittest.mock import AsyncMock, MagicMock
 
 import psutil
 import pytest
@@ -41,7 +43,7 @@ from server.models.child import Child
 from server.models.database import create_ogk_engine, get_db
 from server.models.device import Device
 from server.models.user import User
-from server.services.command_hub import CommandHub, command_hub
+from server.services.command_hub import CommandHub, CommandQueueFull, command_hub
 
 
 class _FakeProc:
@@ -298,9 +300,108 @@ async def test_command_hub_flushes_pending_on_connect_and_guards_disconnect(comm
     ws2 = _WS(sent_ws2)
     await hub.connect("dev-1", ws2, load_pending)
     await hub.disconnect("dev-1", ws1)
-    # ws2 must STILL be active!
     assert hub.is_connected("dev-1") is True
-    assert hub.active_connections["dev-1"] is ws2
+    with sessions() as db:
+        latest = await hub.send_command("dev-1", "UNLOCK", db=db)
+    assert sent_ws1 == [queued]
+    assert sent_ws2 == [queued, latest]
+
+
+@pytest.mark.asyncio
+async def test_reconnect_delivers_pending_commands_before_live_commands(command_sessions):
+    device_id = "reconnecting"
+    sessions = command_sessions(device_id)
+    hub = CommandHub()
+    started_replay = asyncio.Event()
+    release_replay = asyncio.Event()
+    enqueuing_live = asyncio.Event()
+    delivered = []
+
+    with sessions() as db:
+        old = await hub.send_command(device_id, "LOCK_NOW", db=db)
+
+    def load_pending():
+        with sessions() as db:
+            return hub.get_pending_commands(device_id, db=db)
+
+    async def send(payload):
+        if payload["command_id"] == old["command_id"]:
+            started_replay.set()
+            await release_replay.wait()
+        delivered.append(payload["command"])
+
+    websocket = AsyncMock()
+    websocket.send_json.side_effect = send
+
+    async def submit_live():
+        with sessions() as db:
+            await hub.send_commands([device_id], "UNLOCK", db=db, before_enqueue=enqueuing_live.set)
+
+    async with asyncio.TaskGroup() as tasks:
+        tasks.create_task(hub.connect(device_id, websocket, load_pending))
+        await asyncio.wait_for(started_replay.wait(), timeout=2)
+        tasks.create_task(submit_live())
+        await asyncio.wait_for(enqueuing_live.wait(), timeout=2)
+        assert [command["command"] for command in load_pending()] == ["LOCK_NOW", "UNLOCK"]
+        release_replay.set()
+
+    assert delivered == ["LOCK_NOW", "UNLOCK"]
+
+
+@pytest.mark.asyncio
+async def test_websocket_rechecks_device_revoked_during_registration(command_sessions, monkeypatch):
+    from server.routers import ws as ws_router
+
+    device_id = "revoked-during-registration"
+    sessions = command_sessions(device_id)
+    hub = CommandHub()
+    with sessions() as db:
+        await hub.send_command(device_id, "LOCK_NOW", db=db)
+    monkeypatch.setattr(ws_router, "SessionLocal", sessions)
+    monkeypatch.setattr(ws_router, "command_hub", hub)
+    monkeypatch.setattr(ws_router, "decode_jwt_token", lambda _: {"sub": device_id, "type": "device_access"})
+
+    async def register_after_revoke():
+        with sessions.begin() as db:
+            db.get(Device, device_id).token_revoked = 1
+        await hub.disconnect(device_id, close_code=1008)
+
+    socket = AsyncMock()
+    socket.query_params = {}
+    socket.headers = {"authorization": "Bearer fixture"}
+    socket.accept.side_effect = register_after_revoke
+
+    await ws_router.agent_websocket_endpoint(socket, device_id)
+
+    socket.close.assert_awaited_once_with(code=1008)
+    socket.send_json.assert_not_awaited()
+    socket.receive_json.assert_not_awaited()
+    assert not hub.is_connected(device_id)
+
+
+def test_concurrent_writers_respect_sqlite_queue_capacity(command_sessions, monkeypatch):
+    from server.services import command_hub as hub_module
+
+    device_id = "one-slot"
+    sessions = command_sessions(device_id)
+    monkeypatch.setattr(hub_module, "MAX_PENDING_COMMANDS_PER_DEVICE", 1)
+    starting = Barrier(2)
+
+    def submit(command):
+        with sessions() as db:
+            starting.wait(timeout=5)
+            try:
+                return asyncio.run(CommandHub().send_command(device_id, command, db=db))
+            except CommandQueueFull:
+                return None
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(submit, ["LOCK_NOW", "UNLOCK"]))
+
+    accepted = [result for result in results if result is not None]
+    assert len(accepted) == 1
+    with sessions() as db:
+        assert CommandHub.get_pending_commands(device_id, db=db) == accepted
 
 
 def test_heartbeat_updates_policy_version_and_commands_report_realtime():

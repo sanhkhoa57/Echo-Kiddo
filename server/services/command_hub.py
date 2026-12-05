@@ -5,6 +5,7 @@ import hashlib
 import json
 import uuid
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from threading import Lock
 from typing import Any
@@ -29,59 +30,61 @@ class CommandTargetUnavailable(Exception):
     """A target was removed or revoked before the command could be queued."""
 
 
+@dataclass
+class DeviceConnection:
+    websocket: WebSocket
+    load_pending: Callable[[], list[dict[str, Any]] | None]
+    send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    sent_ids: set[str] = field(default_factory=set)
+
+
 class CommandHub:
     """Manages WebSocket connections and immediate dispatch of urgent commands."""
 
     def __init__(self):
         # device_id -> active WebSocket connection
-        self.active_connections: dict[str, WebSocket] = {}
+        self._connections: dict[str, DeviceConnection] = {}
         # Only the live sockets are process-local. The DB holds the command queue.
         self._lock = Lock()
 
     async def connect(self, device_id: str, websocket: WebSocket,
-                      load_pending: Callable[[], list[dict[str, Any]]]) -> None:
+                      load_pending: Callable[[], list[dict[str, Any]] | None]) -> bool:
         await websocket.accept()
-        previous: WebSocket | None = None
+        connection = DeviceConnection(websocket, load_pending)
         with self._lock:
-            previous = self.active_connections.get(device_id)
-            self.active_connections[device_id] = websocket
-        queued = load_pending()
-        if previous is not None and previous is not websocket:
-            try:
-                await previous.close(code=1000)
-            except Exception:
-                pass
-        # Flush any commands queued while the device was reconnecting
-        for payload in queued:
-            try:
-                await asyncio.wait_for(websocket.send_json(payload), timeout=WS_SEND_TIMEOUT_SEC)
-            except Exception:
-                await self.disconnect(device_id, websocket)
-                break
+            previous = self._connections.get(device_id)
+            self._connections[device_id] = connection
+        if previous is not None and previous.websocket is not websocket:
+            await self._close(previous.websocket, 1000)
+        return await self._drain_pending(device_id, connection)
 
     async def disconnect(
         self,
         device_id: str,
         websocket: WebSocket | None = None,
         *,
-        close_code: int = 1008,
+        close_code: int | None = None,
     ) -> None:
         to_close: WebSocket | None = None
         with self._lock:
-            current = self.active_connections.get(device_id)
-            if current is not None and (websocket is None or current is websocket):
-                del self.active_connections[device_id]
-                if websocket is None:
-                    to_close = current
+            current = self._connections.get(device_id)
+            if current is not None and (websocket is None or current.websocket is websocket):
+                del self._connections[device_id]
+                if websocket is None or close_code is not None:
+                    to_close = current.websocket
         if to_close is not None:
-            try:
-                await to_close.close(code=close_code)
-            except Exception:
-                pass
+            await self._close(to_close, close_code if close_code is not None else 1008)
+
+    @staticmethod
+    async def _close(websocket: WebSocket, code: int) -> None:
+        try:
+            await asyncio.wait_for(websocket.close(code=code), timeout=WS_SEND_TIMEOUT_SEC)
+        except Exception:
+            pass
 
     def is_connected(self, device_id: str) -> bool:
         with self._lock:
-            return device_id in self.active_connections
+            return device_id in self._connections
 
     def sign_command(self, cmd_id: str, command: str, issued_at_utc: str, params: dict) -> str:
         """Computes HMAC-SHA256 signature for urgent command."""
@@ -127,10 +130,10 @@ class CommandHub:
             raise
 
         with self._lock:
-            for device_id, payload in commands.items():
-                ws = self.active_connections.get(device_id)
-                if ws is not None:
-                    deliveries.append(self._deliver(device_id, ws, payload))
+            for device_id in commands:
+                connection = self._connections.get(device_id)
+                if connection is not None:
+                    deliveries.append(self._drain_pending(device_id, connection))
 
         if deliveries:
             await asyncio.gather(*deliveries)
@@ -170,11 +173,33 @@ class CommandHub:
             "signature": sig,
         }
 
-    async def _deliver(self, device_id: str, ws: WebSocket, payload: dict[str, Any]) -> None:
-        try:
-            await asyncio.wait_for(ws.send_json(payload), timeout=WS_SEND_TIMEOUT_SEC)
-        except Exception:
-            await self.disconnect(device_id, ws)
+    def _is_current(self, device_id: str, connection: DeviceConnection) -> bool:
+        with self._lock:
+            return self._connections.get(device_id) is connection
+
+    async def _drain_pending(self, device_id: str, connection: DeviceConnection) -> bool:
+        # Initial replay and live delivery share a per-socket lock and the same DB ordering.
+        async with connection.send_lock:
+            if not self._is_current(device_id, connection):
+                return False
+            try:
+                pending = connection.load_pending()
+                if pending is None:
+                    await self.disconnect(device_id, connection.websocket, close_code=1008)
+                    return False
+                connection.sent_ids.intersection_update(command["command_id"] for command in pending)
+                for payload in pending:
+                    if not self._is_current(device_id, connection):
+                        return False
+                    command_id = payload["command_id"]
+                    if command_id in connection.sent_ids:
+                        continue
+                    await asyncio.wait_for(connection.websocket.send_json(payload), timeout=WS_SEND_TIMEOUT_SEC)
+                    connection.sent_ids.add(command_id)
+            except Exception:
+                await self.disconnect(device_id, connection.websocket, close_code=1011)
+                return False
+            return self._is_current(device_id, connection)
 
     @staticmethod
     def ack_command_ids(device_id: str, command_ids: list[str], *, db: Session) -> int:

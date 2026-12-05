@@ -34,7 +34,7 @@ Tuân thủ nghiêm ngặt Mục 2 của `docs/technical-specification.md`:
 ├── server/                      # EC Server (FastAPI + SQLite WAL)
 │   ├── auth/                    # Argon2id, JWT, Anti-IDOR, CSRF Token
 │   ├── models/                  # SQLAlchemy 2.0 ORM (10 bảng CSDL)
-│   ├── migrations/              # Alembic (0001–0003) + alembic.ini
+│   ├── migrations/              # Alembic (0001–0004) + alembic.ini
 │   ├── routers/                 # REST API v1 (Auth, Enroll, Policy, Events, Commands, Reports, Audit)
 │   ├── schemas/                 # Pydantic v2 schemas với validator eTLD+1 nghiêm ngặt
 │   ├── seeds/                   # Danh mục 235 tên miền an toàn mẫu (domain_catalog.json)
@@ -93,7 +93,7 @@ alembic -c server/alembic.ini upgrade head     # tạo/nâng cấp bảng
 alembic -c server/alembic.ini downgrade base   # hoàn tác (chỉ dùng khi thử nghiệm)
 ```
 
-Khi đổi model: `alembic -c server/alembic.ini revision --autogenerate -m "mô tả"`. Server vẫn tự `create_all` khi khởi động để demo chạy ngay; migration là đường nâng cấp có đánh phiên bản.
+Khi đổi model, dùng `alembic -c server/alembic.ini revision --autogenerate -m "mô tả"`. Server tự tạo bảng khi khởi động để chạy demo. Khi nâng cấp database đã được bản cũ tự tạo, `upgrade head` kiểm tra schema hiện có trước khi ghi revision và bổ sung các bảng còn thiếu. Nếu schema khác dự kiến, lệnh dừng để có thể kiểm tra dữ liệu trước khi tiếp tục.
 
 ### 3.4. Khởi Chạy Nhanh Cho Phòng Lab & Đánh Giá (All-in-One Lab Hub)
 Để thiết lập chứng chỉ bảo mật TLS tự ký (Self-Signed Cert với SAN `localhost`, `127.0.0.1`, LAN IP), trích xuất SHA-256 Fingerprint phục vụ Certificate Pinning và khởi chạy nhanh mọi dịch vụ:

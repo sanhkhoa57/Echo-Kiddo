@@ -51,13 +51,17 @@ async def agent_websocket_endpoint(
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
         return
 
-    def load_pending() -> list[dict]:
+    def load_pending() -> list[dict] | None:
         with SessionLocal() as db:
+            device = db.get(Device, device_id)
+            if device is None or device.token_revoked:
+                return None
             return command_hub.get_pending_commands(device_id, db=db)
 
     try:
         # Register the socket, then replay pending commands from a short-lived DB session.
-        await command_hub.connect(device_id, websocket, load_pending)
+        if not await command_hub.connect(device_id, websocket, load_pending):
+            return
         while True:
             msg = await websocket.receive_json()
             command_id = msg.get("command_id")
