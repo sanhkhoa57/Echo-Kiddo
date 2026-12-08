@@ -19,7 +19,9 @@ class UserCreate(BaseModel):
 class UserLogin(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    email: EmailStr
+    # Plain lookup key, like the web login form: no format check here, so lab accounts
+    # on reserved domains (the demo parent@ogk.local) can still sign in through the API.
+    email: str = Field(min_length=3, max_length=254)
     password: str
 
 

@@ -80,6 +80,22 @@ def test_parent_registration_and_login(test_app_and_db):
     assert "ogk_session" in res_login.cookies
 
 
+def test_api_login_accepts_reserved_domain_demo_account(test_app_and_db):
+    """The README demo account (parent@ogk.local) must sign in through the REST API, like the web form."""
+    from server.services.accounts import create_parent_account
+    client, SessionLocal = test_app_and_db
+    db = SessionLocal()
+    create_parent_account(db, "parent@ogk.local", "AdminPassword123!")
+    db.close()
+
+    ok = client.post("/api/v1/auth/login", json={"email": " Parent@OGK.local ", "password": "AdminPassword123!"})
+    assert ok.status_code == 200, ok.text
+    assert "access_token" in ok.json()
+
+    wrong = client.post("/api/v1/auth/login", json={"email": "parent@ogk.local", "password": "WrongPassword!"})
+    assert wrong.status_code == 401
+
+
 def test_lockout_after_5_failed_attempts(test_app_and_db):
     """Verify 15-minute account lockout after 5 consecutive failed logins."""
     client, _ = test_app_and_db
