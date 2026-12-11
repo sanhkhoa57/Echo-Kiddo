@@ -143,7 +143,11 @@ class BrowserPolicyGuard:
                     except FileNotFoundError:
                         pass
                     try:
-                        winreg.DeleteKey(winreg.HKEY_LOCAL_MACHINE, subkey)
+                        # Only an empty key: an administrator may have added policies since
+                        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, subkey) as key:
+                            subkeys, values, _ = winreg.QueryInfoKey(key)
+                        if not subkeys and not values:
+                            winreg.DeleteKey(winreg.HKEY_LOCAL_MACHINE, subkey)
                     except OSError:
                         pass
                 else:

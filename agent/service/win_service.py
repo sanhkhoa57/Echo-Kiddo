@@ -35,7 +35,7 @@ from agent.core.app_controller import AppController, AppUsageTracker, LOCK_BLOCK
 from agent.core.pin_auth import verify_pin_hash, load_offline_pin_hash
 from agent.dns.domain_engine import DomainPolicyEngine
 from agent.dns.dns_proxy import DnsProxyServer
-from agent.platform.network_guard import NetworkDnsGuard
+from agent.platform.network_guard import NetworkDnsGuard, flush_dns_cache
 from agent.platform.browser_policy import BrowserPolicyGuard
 from agent.platform.bypass_detector import BypassDetector
 from agent.ipc.pipe_protocol import IpcPipeHandler, IpcEnvelope, IpcServer
@@ -49,7 +49,12 @@ DEFAULT_ENROLL_SERVER_URL = "https://127.0.0.1:8000"
 
 QUOTA_WARNINGS = ("warn_10m", "warn_5m", "warn_1m")
 RECENT_BLOCKS_MAX = 20
-BLOCK_NOTIFY_COOLDOWN_SEC = 30.0      # same subject is announced at most once per window
+ASYNC_RESTART_DELAY_SEC = 5.0
+DNS_RETRY_SEC = 60.0
+BLOCK_NOTIFY_COOLDOWN_SEC = 30.0      # same website is announced at most once per window
+# Apps: short window. Just long enough to merge one launch (Chrome starts many processes,
+# all closed in the same scan) into one notice; a child who reopens the app is told again.
+APP_BLOCK_NOTIFY_COOLDOWN_SEC = 5.0
 LOCK_NOTIFY_COOLDOWN_SEC = 300.0      # one notice per lock, not one per closed program
 LOCK_NOTICE_KEY = "__screen_time_lock__"
 TRAY_LIVENESS_TIMEOUT_SEC = 15.0      # tray polls every 2s; silence this long = tray gone
@@ -102,10 +107,12 @@ class OGKServiceCore:
         self.screen_time_mgr = ScreenTimeManager(db=self.db)
         self.app_controller = AppController(
             event_buffer=self.event_buffer,
-            on_blocked_callback=self._note_block,
+            on_blocked_callback=self._note_app_block,
         )
         self.app_usage_tracker = AppUsageTracker(event_buffer=self.event_buffer)
         self.domain_engine = DomainPolicyEngine()
+        self.domain_engine.is_paused = self.screen_time_mgr.are_controls_paused
+        self._controls_were_paused: bool = False
         self.dns_proxy = DnsProxyServer(
             engine=self.domain_engine, host="127.0.0.1", port=53,
             event_buffer=self.event_buffer,
@@ -164,7 +171,12 @@ class OGKServiceCore:
             logger.debug("Could not record %s event: %s", event_type, e)
             return False
 
-    def _note_block(self, subject: str, reason: str) -> None:
+    def _note_app_block(self, subject: str, reason: str) -> None:
+        """App Controller callback: a blocked app is announced again after a few seconds."""
+        self._note_block(subject, reason, subject_cooldown=APP_BLOCK_NOTIFY_COOLDOWN_SEC)
+
+    def _note_block(self, subject: str, reason: str,
+                    subject_cooldown: float = BLOCK_NOTIFY_COOLDOWN_SEC) -> None:
         """Queues a block notice (exe name or eTLD+1 + reason) for the Tray UI so that
         nothing is ever blocked silently (FR-F2-02)."""
         if not subject:
@@ -173,7 +185,7 @@ class OGKServiceCore:
         # A lock closes many programs at once: one notice for the lock, not one per program
         is_lock = reason == LOCK_BLOCK_REASON
         key = LOCK_NOTICE_KEY if is_lock else subject
-        cooldown = LOCK_NOTIFY_COOLDOWN_SEC if is_lock else BLOCK_NOTIFY_COOLDOWN_SEC
+        cooldown = LOCK_NOTIFY_COOLDOWN_SEC if is_lock else subject_cooldown
         with self._state_lock:
             last = self._last_block_notified.get(key)
             if last is not None and now - last < cooldown:
@@ -204,7 +216,14 @@ class OGKServiceCore:
         policy = self.server_client.active_policy
         halted = self.session_launcher.is_unprotected_halt
 
-        remaining_sec = self.screen_time_mgr.get_remaining_seconds(policy)
+        daily_limit_sec = max(0, int(self.screen_time_mgr.get_daily_limit_seconds(policy)))
+        is_parent_paused = self.screen_time_mgr.is_parent_paused()
+        parent_pause_remaining_sec = self.screen_time_mgr.get_parent_pause_remaining_seconds()
+        # Never leak the 999999 parent-pause sentinel into Tray remaining_sec display.
+        if is_parent_paused:
+            remaining_sec = max(0, daily_limit_sec - self.screen_time_mgr.used_total_sec)
+        else:
+            remaining_sec = max(0, self.screen_time_mgr.get_remaining_seconds(policy))
         is_locked, reason, warning = self._evaluate_lock(policy)
 
         with self._state_lock:
@@ -227,21 +246,26 @@ class OGKServiceCore:
             summary = self.db.get_today_usage_summary(limit=5)
         except Exception as e:
             logger.debug("Could not build usage summary: %s", e)
-            summary = {"top_apps": [], "top_domains": []}
+            summary = {"top_apps": [], "top_domains": [], "blocked_today": 0, "recent_blocks": []}
 
         return {
             "used_total_sec": self.screen_time_mgr.used_total_sec,
-            "remaining_sec": max(0, remaining_sec),
+            "daily_limit_sec": daily_limit_sec,
+            "bonus_sec": max(0, int(self.screen_time_mgr.bonus_sec)),
+            "remaining_sec": remaining_sec,
             "is_locked": is_locked,
             "lock_reason": reason,
             "warning": warning,
-            "is_parent_paused": self.screen_time_mgr.is_parent_paused(),
+            "is_parent_paused": is_parent_paused,
+            "parent_pause_remaining_sec": parent_pause_remaining_sec,
             "unprotected_halt": halted,
             "tray_registered": self.session_launcher.is_tray_registered,
             "enrolled": bool(self.server_client.device_id),
             "recent_blocks": recent_blocks,
             "top_apps": summary.get("top_apps", []),
             "top_domains": summary.get("top_domains", []),
+            "blocked_today": int(summary.get("blocked_today", 0)),
+            "today_blocks": summary.get("recent_blocks", []),
         }
 
     def _get_agent_health(self) -> dict:
@@ -457,14 +481,39 @@ class OGKServiceCore:
         """Proxy is up: give it the network's own resolvers as fallback, then lock DNS."""
         if self.server_client.revoked:
             return
-        self.dns_proxy.set_extra_upstreams(self.net_guard.original_upstreams())
+        self._refresh_upstreams()
         self.net_guard.lock_ipv6 = bool(getattr(self.dns_proxy, "ipv6_active", False))
         self.net_guard.lock_dns_to_loopback()
+
+    def _controls_paused(self) -> bool:
+        """Parent pause state; DNS answers cached under the other state are dropped when it
+        changes, so blocked sites open at once and are filtered again at once."""
+        paused = self.screen_time_mgr.are_controls_paused()
+        if paused != self._controls_were_paused:
+            self._controls_were_paused = paused
+            self.dns_proxy.cache.clear()
+            flush_dns_cache()
+        return paused
+
+    def _refresh_upstreams(self) -> None:
+        """Fallback resolvers: those of the network the PC is on now, then the original ones.
+        A laptop that moved from home to school must not keep asking the home router."""
+        self.dns_proxy.set_extra_upstreams(list(dict.fromkeys(
+            [*self.net_guard.current_dhcp_upstreams(), *self.net_guard.original_upstreams()])))
+
+    def _release_dead_dns_lock(self) -> None:
+        """No proxy is answering: adapters left on 127.0.0.1 would have no Internet at all."""
+        try:
+            if self.net_guard.restore_if_locked():
+                logger.warning("DNS proxy was down while adapters pointed at it: DNS restored.")
+        except Exception as e:
+            logger.error("Failed releasing the DNS lock: %s", e)
 
     def start(self) -> None:
         """Initializes subsystems and starts loops."""
         logger.info("Starting OGK Service Core...")
         self.running = True
+        self.net_guard.shutting_down = False
         self._last_tray_poll_monotonic = time.monotonic()
 
         # IPC first: the tray can confirm its icon (TRAY_READY) while the snapshots and
@@ -499,6 +548,44 @@ class OGKServiceCore:
             logger.debug("Direct LockWorkStation skipped: %s", e)
 
     def _run_async_worker(self) -> None:
+        """Keeps the async loop alive: if it ever dies, DNS is given back first, then retried."""
+        while self.running:
+            try:
+                self._run_async_loop()
+                return
+            except Exception as e:
+                logger.exception("Async worker crashed: %s", e)
+            self.net_guard.shutting_down = True  # a lock still in progress must not outlive this
+            self.dns_proxy.release_after_crash()
+            self._discard_async_loop()
+            if not self.running:
+                return
+            self._release_dead_dns_lock()
+            self.server_client.reset_connections()
+            time.sleep(ASYNC_RESTART_DELAY_SEC)
+            self.net_guard.shutting_down = False
+            if not self.running:  # stop() came in between
+                self.net_guard.shutting_down = True
+
+    def _discard_async_loop(self) -> None:
+        """Best-effort end of a crashed loop: lets its tasks close their sockets."""
+        loop = self._async_loop
+        if loop is None or loop.is_closed():
+            return
+        try:
+            tasks = asyncio.all_tasks(loop)
+            for task in tasks:
+                task.cancel()
+            if tasks:
+                loop.run_until_complete(asyncio.wait(tasks, timeout=2.0))
+        except Exception as e:
+            logger.debug("Crashed loop could not finish its tasks: %s", e)
+        try:
+            loop.close()
+        except Exception as e:
+            logger.debug("Crashed loop could not be closed: %s", e)
+
+    def _run_async_loop(self) -> None:
         """Runs the asyncio loop for DNS Proxy, Heartbeat, and WebSocket."""
         if _IS_WINDOWS and hasattr(asyncio, "SelectorEventLoop"):
             # SelectorEventLoop avoids CPython's ProactorEventLoop UDP _loop_reading
@@ -514,6 +601,19 @@ class OGKServiceCore:
             # Heartbeat / policy / WebSocket start now: they do not touch adapter DNS, so
             # they need not wait for the netsh calls of the lock (seconds on a VM)
             await self.server_client.start()
+            await _lock_or_release(proxy_ok)
+            # Keep loop active; a program that held port 53 at boot may let go of it later
+            last_try = time.monotonic()
+            while self.running:
+                await asyncio.sleep(1.0)
+                if not self.dns_proxy.is_running and time.monotonic() - last_try >= DNS_RETRY_SEC:
+                    proxy_ok = await self.dns_proxy.start()
+                    await _lock_or_release(proxy_ok)
+                    last_try = time.monotonic()
+            self.dns_proxy.stop()
+            self.server_client.stop()
+
+        async def _lock_or_release(proxy_ok: bool) -> None:
             if proxy_ok:
                 if self.running and not self.session_launcher.is_unprotected_halt:
                     await asyncio.get_running_loop().run_in_executor(None, self._lock_dns_to_proxy)
@@ -524,11 +624,8 @@ class OGKServiceCore:
                     "Adapter DNS left untouched so the PC keeps Internet access; website "
                     "filtering is unavailable until this is fixed.",
                     conflict.get("process_name", "unknown"), conflict.get("pid"))
-            # Keep loop active
-            while self.running:
-                await asyncio.sleep(1.0)
-            self.dns_proxy.stop()
-            self.server_client.stop()
+                # After a crash the adapters may still be locked from the previous run
+                await asyncio.get_running_loop().run_in_executor(None, self._release_dead_dns_lock)
 
         self._async_loop.run_until_complete(_main_async())
 
@@ -598,8 +695,8 @@ class OGKServiceCore:
                     policy_id=str(self.server_client.current_policy_version),
                 )
 
-                # 3. Process scan & enforcement (every 2s)
-                if last_scan_time == 0.0 or (now - last_scan_time) >= 2.0:
+                # 3. Process scan & enforcement (every 2s), resting during a parent pause
+                if not self._controls_paused() and (last_scan_time == 0.0 or (now - last_scan_time) >= 2.0):
                     last_scan_time = now
                     app_rules = policy.get("app_rules", [])
                     cat_quotas = policy.get("category_quotas", {})
@@ -615,6 +712,7 @@ class OGKServiceCore:
                 if (last_tamper_check_time == 0.0 or (now - last_tamper_check_time) >= 10.0) and self.dns_proxy.is_running:
                     last_tamper_check_time = now
                     self.net_guard.check_and_enforce_anti_tamper()
+                    self._refresh_upstreams()
 
                 # 6. Bypass vector scan (VPN / System Proxy / DoT port 853, every 30s)
                 if last_bypass_check_time == 0.0 or (now - last_bypass_check_time) >= BYPASS_SCAN_INTERVAL_SEC:
@@ -630,6 +728,7 @@ class OGKServiceCore:
         """Clean shutdown and rollback (joins worker threads first so they cannot re-lock DNS)."""
         logger.info("Stopping OGK Service Core...")
         self.running = False
+        self.net_guard.shutting_down = True  # a lock still in progress must not outlive the restore
 
         # Wait briefly for monitoring & async loops to exit before restoring DNS
         for attr in ("_monitor_thread", "_async_thread"):

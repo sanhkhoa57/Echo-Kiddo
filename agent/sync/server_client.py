@@ -82,14 +82,32 @@ class AgentServerClient:
         self._running: bool = False
         self._tasks: set = set()
         # Command ids already executed (pending commands are re-delivered by heartbeat)
-        self._executed_command_ids: deque = deque(maxlen=512)
+        self._executed_command_ids: deque = deque(self._load_executed_command_ids(), maxlen=512)
         self._pending_http_acks: set[str] = set()
         self._client_lock: Optional[asyncio.Lock] = None
         self._refresh_lock: Optional[asyncio.Lock] = None
+        self._sync_now_event: Optional[asyncio.Event] = None
+        self._server_rejects_live_state: bool = False
 
         # Pairing identity survives restarts: fill anything not passed in from agent.db
         self.load_saved_credentials()
         self._sync_identity()
+
+    def _load_executed_command_ids(self) -> list:
+        try:
+            return list(self.db.get_executed_command_ids()) if self.db else []
+        except Exception as e:
+            logger.debug("Could not read executed commands: %s", e)
+            return []
+
+    def reset_connections(self) -> None:
+        """Forgets everything tied to an event loop that died, before running on a new one."""
+        self._http_client = None
+        self._client_lock = None
+        self._refresh_lock = None
+        self._sync_now_event = None
+        self._tasks.clear()
+        self.ws_connected = False
 
     # ------------------------------------------------------------------ credentials
     def policy_secret(self) -> str:
@@ -370,6 +388,11 @@ class AgentServerClient:
                 logger.error("Token refresh network error: %s", e)
                 return False
 
+    @staticmethod
+    def _drop_live_state(payload: Dict[str, Any]) -> None:
+        for name in ("bonus_sec", "parent_paused", "parent_pause_remaining_sec"):
+            payload.pop(name, None)
+
     async def send_heartbeat(self) -> Dict[str, Any]:
         """
         Sends 60s heartbeat to server (FR-LC-02).
@@ -380,18 +403,30 @@ class AgentServerClient:
 
         used_sec = self.screen_time_mgr.used_total_sec if self.screen_time_mgr else 0
         mono_sec = self.screen_time_mgr.last_monotonic if self.screen_time_mgr else 0.0
+        bonus_sec = getattr(self.screen_time_mgr, "bonus_sec", 0) if self.screen_time_mgr else 0
+        parent_paused = bool(self.screen_time_mgr.is_parent_paused()) if self.screen_time_mgr else False
+        pause_rem = (
+            self.screen_time_mgr.get_parent_pause_remaining_seconds()
+            if (self.screen_time_mgr and hasattr(self.screen_time_mgr, "get_parent_pause_remaining_seconds"))
+            else 0
+        )
 
         # Must match server HeartbeatRequest exactly (extra="forbid"); the device identity
         # comes from the Bearer token, not from the body.
         acked_to_send = list(self._pending_http_acks)
         payload: Dict[str, Any] = {
             "used_sec": max(0, int(used_sec)),
+            "bonus_sec": max(0, int(bonus_sec)),
+            "parent_paused": parent_paused,
+            "parent_pause_remaining_sec": max(0, int(pause_rem)),
             "local_utc": datetime.now(timezone.utc).isoformat(),
             "monotonic_sec": max(0.0, float(mono_sec)),
             "policy_version": max(0, int(self.current_policy_version)),
         }
         if acked_to_send:
             payload["acked_command_ids"] = acked_to_send[:200]
+        if self._server_rejects_live_state:
+            self._drop_live_state(payload)
         headers = {"Authorization": f"Bearer {self.access_token}"}
 
         resp = await client.post(url, json=payload, headers=headers)
@@ -400,6 +435,11 @@ class AgentServerClient:
             if await self.refresh_access_token():
                 headers = {"Authorization": f"Bearer {self.access_token}"}
                 resp = await client.post(url, json=payload, headers=headers)
+        if resp.status_code == 422 and not self._server_rejects_live_state:
+            # A server older than this agent refuses fields it does not know
+            self._drop_live_state(payload)
+            resp = await client.post(url, json=payload, headers=headers)
+            self._server_rejects_live_state = resp.status_code == 200
 
         if self.revoked or self._check_revoked(resp):
             return {}
@@ -576,6 +616,13 @@ class AgentServerClient:
             return False
         self._executed_command_ids.append(cmd_id)
         await self._execute_command(cmd_envelope)
+        if self.db and cmd_envelope["command"] == "ADD_TIME_15M":
+            # Saved across restarts, or a re-delivered +15 minutes would be granted again. Other
+            # commands are safe to repeat, and a pause (kept in memory only) has to be.
+            try:
+                self.db.mark_command_executed(cmd_id)
+            except Exception as e:
+                logger.warning("Could not save executed command %s: %s", cmd_id, e)
         return True
 
     async def _execute_command(self, cmd_envelope: Dict[str, Any]) -> None:
@@ -632,7 +679,7 @@ class AgentServerClient:
         elif cmd_type == "PARENT_PAUSE_2H":
             duration = params.get("duration_seconds", 7200)
             if self.screen_time_mgr:
-                self.screen_time_mgr.activate_parent_pause(duration)
+                self.screen_time_mgr.activate_parent_pause(duration, all_controls=True)
 
         elif cmd_type == "PURGE_DATA":
             if self.event_buffer:
@@ -645,11 +692,20 @@ class AgentServerClient:
         elif cmd_type == "POLICY_UPDATED":
             await self.fetch_and_apply_policy()
 
+        if cmd_type in ("LOCK_NOW", "UNLOCK", "ADD_TIME_15M", "PARENT_PAUSE_2H", "PURGE_DATA"):
+            self.trigger_immediate_sync()
+
+    def trigger_immediate_sync(self) -> None:
+        """Wakes _sync_worker_loop so Dashboard sees updated bonus/pause/usage without waiting 60s."""
+        if self._sync_now_event is not None:
+            self._sync_now_event.set()
+
     async def run_websocket_loop(self) -> None:
         """Maintains persistent WebSocket connection for real-time urgent commands (< 5s) with Exponential Backoff + Jitter."""
         retry_count = 0
         base_delay = 1.0
         max_delay = 60.0
+        refreshed = False  # one token refresh + quick retry per failure, then back off
 
         while self._running:
             if not self.device_id or not self.access_token:
@@ -675,6 +731,7 @@ class AgentServerClient:
                 async with websockets.connect(endpoint, additional_headers=headers, ssl=ssl_context) as ws:
                     self.ws_connected = True
                     retry_count = 0  # Reset backoff upon successful connection
+                    refreshed = False
                     logger.info("Connected to WebSocket Command Hub: %s", endpoint)
 
                     async for msg_str in ws:
@@ -696,14 +753,17 @@ class AgentServerClient:
                                 await ws.send(json.dumps(ack))
                         except Exception as parse_err:
                             logger.error("Error processing WebSocket message: %s", parse_err)
+                # Closed cleanly by the server: no exception, but do not reconnect in a tight loop
+                self.ws_connected = False
+                await asyncio.sleep(1.0)
 
             except Exception as e:
                 self.ws_connected = False
                 # Device access tokens expire every 15m: refresh immediately before reconnecting
-                if self.refresh_token:
+                if self.refresh_token and not refreshed:
                     try:
                         if await self.refresh_access_token():
-                            retry_count = 0
+                            refreshed = True
                             await asyncio.sleep(0.5)
                             continue
                     except Exception:
@@ -719,6 +779,7 @@ class AgentServerClient:
                     endpoint, e, total_sleep, retry_count
                 )
                 await asyncio.sleep(total_sleep)
+                refreshed = False
 
     async def start(self) -> None:
         """Starts background loops for heartbeat, event sync, and WebSocket."""
@@ -744,6 +805,7 @@ class AgentServerClient:
         installer pairs it after the agent started), and a failed one is retried after
         3, 6, 12 ... s instead of a flat minute, so the dashboard shows the device online
         within seconds of installation."""
+        self._sync_now_event = asyncio.Event()
         failures = 0
         while self._running:
             if not self.device_id or not self.access_token:
@@ -767,8 +829,16 @@ class AgentServerClient:
                 except Exception as e:
                     logger.debug("Event batch upload failed: %s", e)
             delay = SYNC_INTERVAL_SEC if failures == 0 else min(
-                SYNC_INTERVAL_SEC, SYNC_RETRY_BASE_SEC * (2 ** (failures - 1)))
-            await asyncio.sleep(delay)
+                SYNC_INTERVAL_SEC, SYNC_RETRY_BASE_SEC * (2 ** min(failures - 1, 10)))
+            await self._wait_next_sync(delay)
+
+    async def _wait_next_sync(self, delay: float) -> None:
+        """Sleeps until the next sync, or until trigger_immediate_sync()."""
+        try:
+            await asyncio.wait_for(self._sync_now_event.wait(), timeout=delay)
+        except asyncio.TimeoutError:
+            pass
+        self._sync_now_event.clear()
 
     def stop(self) -> None:
         """Stops client tasks."""

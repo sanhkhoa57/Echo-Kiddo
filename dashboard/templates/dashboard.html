@@ -66,13 +66,14 @@
         </span>
       </header>
       <p class="today-balance">
-        {% if no_quota %}Hôm nay {{ selected_child.display_name }} không có giờ dùng máy.
+        {% if today.parent_paused %}Đang tạm mở máy cho {{ selected_child.display_name }}{% if today.parent_pause_text %} (còn {{ today.parent_pause_text }}){% endif %}.
+        {% elif no_quota %}Hôm nay {{ selected_child.display_name }} không có giờ dùng máy.
         {% elif today.over %}{{ selected_child.display_name }} đã dùng hết giờ hôm nay.
         {% else %}{{ selected_child.display_name }} còn {{ today.remaining_text }} hôm nay.{% endif %}
       </p>
-      <p class="today-used num">Đã dùng {{ today.used_min }} / {{ today.limit_min }} phút</p>
+      <p class="today-used num">Đã dùng {{ today.used_min }} / {{ today.limit_min }} phút{% if today.bonus_min %} (gồm +{{ today.bonus_min }} phút thưởng){% endif %}</p>
       {% if today.limit_min %}
-        <progress class="today-progress {{ 'is-over' if exhausted else '' }}" value="{{ [today.used_min, today.limit_min]|min }}" max="{{ today.limit_min }}" aria-label="Thời gian đã dùng hôm nay"></progress>
+        <progress class="today-progress {{ 'is-over' if (exhausted and not today.parent_paused) else '' }}" value="{{ [today.used_min, today.limit_min]|min }}" max="{{ today.limit_min }}" aria-label="Thời gian đã dùng hôm nay"></progress>
       {% endif %}
       <div class="today-status">
         <span>{{ icon('shield') }}<span class="num">{{ report.blocked_today }}</span> lần chặn hôm nay</span>

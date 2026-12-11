@@ -59,6 +59,44 @@ def test_a_lock_raises_one_notice_for_many_programs(tmp_path):
     assert [b["subject"] for b in core._recent_blocks] == ["a.exe", "blocked.example"]
 
 
+def test_reopened_blocked_app_is_announced_again_but_websites_keep_long_cooldown(tmp_path, monkeypatch):
+    from agent.service import win_service
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(win_service.time, "monotonic", lambda: clock["now"])
+    core = win_service.OGKServiceCore(db_path=str(tmp_path / "agent.db"))
+    reason = "Application is on the blocklist (Policy block)"
+
+    for _ in range(6):                      # one Chrome launch = many processes, one scan
+        core._note_app_block("chrome.exe", reason)
+    core._note_block("blocked.example", "Chính sách")
+    clock["now"] += win_service.APP_BLOCK_NOTIFY_COOLDOWN_SEC + 1   # child reopens Chrome
+    core._note_app_block("chrome.exe", reason)
+    core._note_block("blocked.example", "Chính sách")              # still inside 30 s
+
+    assert [b["subject"] for b in core._recent_blocks] == ["chrome.exe", "blocked.example", "chrome.exe"]
+
+
+def test_block_notices_wait_their_turn_instead_of_being_dropped(monkeypatch):
+    from agent.ui.tray_app import TrayApplication
+    app = TrayApplication(headless=True)
+    app.headless = False
+    opened = []
+    monkeypatch.setattr(app, "_open_block_window", lambda s, r: opened.append(s))
+
+    app.show_block_explanation("msedge.exe", "x")   # on screen
+    app.show_block_explanation("chrome.exe", "x")   # same scan: must wait, not vanish
+    app.show_block_explanation("chrome.exe", "x")   # already waiting
+    app.show_block_explanation("msedge.exe", "x")   # already on screen
+    assert opened == ["msedge.exe"]
+
+    app._block_notice_closed()                      # child clicks "Em đã hiểu"
+    assert opened == ["msedge.exe", "chrome.exe"]
+    app._block_notice_closed()
+    assert app._block_showing is None
+    app.show_block_explanation("chrome.exe", "x")   # reopened later: shown again
+    assert opened == ["msedge.exe", "chrome.exe", "chrome.exe"]
+
+
 def test_reasons_shown_to_the_child_are_vietnamese():
     from agent.ui.tray_app import block_reason_vi
     assert "khóa máy" in block_reason_vi(ac.LOCK_BLOCK_REASON)

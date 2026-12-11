@@ -41,13 +41,14 @@
       </span>
     </header>
     <p class="today-balance">
-      {% if no_quota %}Hôm nay em không có giờ dùng máy.
+      {% if today.parent_paused %}Bố mẹ đang tạm mở máy{% if today.parent_pause_text %} (còn {{ today.parent_pause_text }}){% endif %}.
+      {% elif no_quota %}Hôm nay em không có giờ dùng máy.
       {% elif today.over %}Hôm nay em hết giờ rồi. Em nhớ lưu bài nhé.
       {% else %}Em còn {{ today.remaining_text }} hôm nay.{% endif %}
     </p>
     {% if not no_quota %}
-      <p class="today-used num">Em đã dùng {{ today.used_min }} / {{ today.limit_min }} phút</p>
-      <progress class="today-progress {{ 'is-over' if today.over else '' }}" value="{{ [today.used_min, today.limit_min]|min }}" max="{{ today.limit_min }}" aria-label="Thời gian đã dùng hôm nay"></progress>
+      <p class="today-used num">Em đã dùng {{ today.used_min }} / {{ today.limit_min }} phút{% if today.bonus_min %} (gồm +{{ today.bonus_min }} phút thưởng){% endif %}</p>
+      <progress class="today-progress {{ 'is-over' if (today.over and not today.parent_paused) else '' }}" value="{{ [today.used_min, today.limit_min]|min }}" max="{{ today.limit_min }}" aria-label="Thời gian đã dùng hôm nay"></progress>
     {% endif %}
     <div class="today-status">
       <span>{{ icon('shield') }}<span class="num">{{ report.blocked_today }}</span> lần chặn hôm nay</span>
@@ -126,33 +127,33 @@
 
   <div class="report-grid kid-grid">
     <article class="card">
-      <header class="card-head"><h2 class="card-title">Ứng dụng em đã mở</h2><span class="ghost-pill">7 ngày</span></header>
-      {% if top_apps %}
+      <header class="card-head"><h2 class="card-title">Ứng dụng hôm nay</h2><span class="ghost-pill">Hôm nay</span></header>
+      {% if today_top_apps %}
         <div class="hbars">
-          {% for a in top_apps %}
+          {% for a in today_top_apps %}
             <div class="hbar"><span class="hbar-name" title="{{ a.subject }}">{{ a.subject }}</span><span class="hbar-val">{{ a.text }}</span><div class="hbar-track"><span style="--pct: {{ a.pct }}%"></span></div></div>
           {% endfor %}
         </div>
-      {% else %}<div class="empty">Chưa có ứng dụng nào trong 7 ngày qua.</div>{% endif %}
+      {% else %}<div class="empty">Chưa có ứng dụng nào hôm nay.</div>{% endif %}
     </article>
 
     <article class="card">
-      <header class="card-head"><h2 class="card-title">Trang web em đã vào</h2>{% call info("kid-domain-info", "Giải thích dữ liệu trang web") %}{{ app_name }} chỉ lưu tên trang web, ví dụ youtube.com. Video và các trang con em mở sẽ không được lưu.{% endcall %}<span class="ghost-pill">7 ngày</span></header>
-      {% if top_domains %}
+      <header class="card-head"><h2 class="card-title">Trang web hôm nay</h2>{% call info("kid-domain-info", "Giải thích dữ liệu trang web") %}{{ app_name }} chỉ lưu tên trang web, ví dụ youtube.com. Video và các trang con em mở sẽ không được lưu.{% endcall %}<span class="ghost-pill">Hôm nay</span></header>
+      {% if today_top_domains %}
         <div class="hbars">
-          {% for d in top_domains %}
+          {% for d in today_top_domains %}
             <div class="hbar"><span class="hbar-name" title="{{ d.subject }}">{{ d.subject }}</span><span class="hbar-val">{{ d.queries }} lượt</span><div class="hbar-track"><span style="--pct: {{ d.pct }}%"></span></div></div>
           {% endfor %}
         </div>
-      {% else %}<div class="empty">Chưa có trang web nào trong 7 ngày qua.</div>{% endif %}
+      {% else %}<div class="empty">Chưa có trang web nào hôm nay.</div>{% endif %}
     </article>
   </div>
 
-  {% if report.recent_blocks %}
+  {% if today_blocks %}
     <article class="card">
-      <header class="card-head"><h2 class="card-title">Những lần bị chặn</h2><span class="ghost-pill num">{{ report.total_blocked_events }} lần trong 7 ngày</span></header>
+      <header class="card-head"><h2 class="card-title">Những lần bị chặn hôm nay</h2><span class="ghost-pill num">{{ report.blocked_today }} lần hôm nay</span></header>
       <ul class="list">
-        {% for b in report.recent_blocks[:6] %}
+        {% for b in today_blocks[:6] %}
           <li>
             <span class="hbar-name" title="{{ b.subject }}">{{ b.subject }}</span>
             <span class="row block-meta"><span class="badge badge-block">{{ 'Ứng dụng' if b.kind == 'app' else 'Trang web' }}</span><span class="small muted num nowrap">{{ b.local_time or b.ts[:16] }}</span></span>

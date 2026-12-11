@@ -61,6 +61,9 @@ DEFAULT_PRIMARY_UPSTREAM = "1.1.1.1"
 DEFAULT_SECONDARY_UPSTREAM = "8.8.8.8"
 DEFAULT_UPSTREAM_PORT = 53
 UPSTREAM_TIMEOUT_SEC = 2.0
+MAX_UPSTREAM_QUERIES = 200      # simultaneous upstream UDP sockets
+MAX_TCP_CLIENTS = 100
+TCP_IDLE_TIMEOUT_SEC = 10.0
 CACHE_MIN_TTL = 5
 CACHE_MAX_TTL = 300
 NEGATIVE_CACHE_TTL = 30
@@ -222,6 +225,10 @@ class DnsProxyServer:
         self.tcp_server: Optional[asyncio.Server] = None
         self.conflict_info: Optional[Dict[str, Any]] = None
         self.is_running: bool = False
+        # The Windows selector loop dies above 512 sockets: bound what clients can open
+        self._tcp_clients: set = set()
+        self._udp_sockets: List[socket.socket] = []
+        self._upstream_slots = asyncio.Semaphore(MAX_UPSTREAM_QUERIES)
 
     def set_extra_upstreams(self, servers: List[str]) -> None:
         """Adds the DNS servers of the network the PC was on (from the adapter snapshot) as
@@ -239,6 +246,10 @@ class DnsProxyServer:
         Checks for port conflict before binding (EX-01).
         Returns True if successfully started, False if blocked by conflict.
         """
+        # State of a previous event loop must not leak into this one
+        self._inflight.clear()
+        self._upstream_slots = asyncio.Semaphore(MAX_UPSTREAM_QUERIES)
+
         # Pre-check port conflict (EX-01)
         self.conflict_info = check_port_53_conflict(self.host, self.port)
         if self.conflict_info:
@@ -253,6 +264,7 @@ class DnsProxyServer:
         # 1. Start UDP Datagram Listener (explicit socket with SIO_UDP_CONNRESET disabled on Windows)
         try:
             udp_sock = _create_bound_udp_socket(socket.AF_INET, self.host, self.port)
+            self._udp_sockets = [udp_sock]
             try:
                 self.udp_transport, _ = await loop.create_datagram_endpoint(
                     lambda: _DnsDatagramProtocol(self),
@@ -281,6 +293,7 @@ class DnsProxyServer:
         if self.listen_ipv6:
             try:
                 udp6_sock = _create_bound_udp_socket(socket.AF_INET6, "::1", self.port)
+                self._udp_sockets.append(udp6_sock)
                 try:
                     self.udp6_transport, _ = await loop.create_datagram_endpoint(
                         lambda: _DnsDatagramProtocol(self),
@@ -333,7 +346,22 @@ class DnsProxyServer:
                 setattr(self, attr, None)
         self.ipv6_active = False
 
+        for writer in list(self._tcp_clients):
+            try:
+                writer.close()
+            except Exception:
+                pass
+        self._tcp_clients.clear()
+
         logger.info("OGK DNS Proxy stopped.")
+
+    def release_after_crash(self) -> None:
+        """stop() for an event loop that died: a transport only closes its socket from the
+        loop, so port 53 would stay taken and the restarted proxy could not bind it."""
+        self.stop()
+        for sock in self._udp_sockets:
+            sock.close()
+        self._udp_sockets = []
 
     def _record_event(self, event_type: str, subject: str) -> None:
         """Records an event; a logging failure must never break the DNS answer."""
@@ -519,6 +547,10 @@ class DnsProxyServer:
         if "_sync_udp_query" in vars(self):
             return await asyncio.get_running_loop().run_in_executor(
                 None, self._sync_udp_query, host, port, query_data, timeout)
+        async with self._upstream_slots:
+            return await self._udp_round_trip(host, port, query_data, timeout)
+
+    async def _udp_round_trip(self, host: str, port: int, query_data: bytes, timeout: float) -> Optional[bytes]:
         loop = asyncio.get_running_loop()
         answer = loop.create_future()
         txid = query_data[:2]
@@ -583,25 +615,30 @@ class DnsProxyServer:
 
     async def _handle_tcp_connection(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         """Handles DNS over TCP queries (RFC 1035: 2-byte big-endian length prefix)."""
+        if len(self._tcp_clients) >= MAX_TCP_CLIENTS:
+            writer.close()
+            return
+        self._tcp_clients.add(writer)
         try:
             while True:
-                prefix = await reader.readexactly(2)
+                prefix = await asyncio.wait_for(reader.readexactly(2), TCP_IDLE_TIMEOUT_SEC)
                 if not prefix:
                     break
                 msg_len = struct.unpack("!H", prefix)[0]
                 if msg_len > 65535:
                     break
-                raw_query = await reader.readexactly(msg_len)
+                raw_query = await asyncio.wait_for(reader.readexactly(msg_len), TCP_IDLE_TIMEOUT_SEC)
 
                 resp_bytes = await self.process_dns_query(raw_query, via_tcp=True)
                 if resp_bytes:
                     writer.write(struct.pack("!H", len(resp_bytes)) + resp_bytes)
-                    await writer.drain()
-        except asyncio.IncompleteReadError:
+                    await asyncio.wait_for(writer.drain(), TCP_IDLE_TIMEOUT_SEC)
+        except (asyncio.IncompleteReadError, asyncio.TimeoutError):
             pass
         except Exception as e:
             logger.debug("TCP client handling error: %s", e)
         finally:
+            self._tcp_clients.discard(writer)
             writer.close()
             try:
                 await writer.wait_closed()

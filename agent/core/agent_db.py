@@ -185,6 +185,14 @@ class AgentDatabase:
                 );
             """)
 
+            # Urgent commands already carried out: the server re-delivers one whose ACK was lost
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS executed_commands (
+                    command_id TEXT PRIMARY KEY,
+                    executed_at_utc TEXT NOT NULL
+                );
+            """)
+
             conn.execute("BEGIN IMMEDIATE")
             columns = {row["name"] for row in conn.execute("PRAGMA table_info(device_credentials)")}
             if "pinned_cert_fingerprint" not in columns:
@@ -392,9 +400,9 @@ class AgentDatabase:
                 SELECT subject,
                        COALESCE(SUM(duration_sec), 0) AS duration_sec,
                        COUNT(*) AS count,
-                       SUM(CASE WHEN type = 'blocked_app' THEN 1 ELSE 0 END) AS blocked_count
+                       0 AS blocked_count
                 FROM event_queue
-                WHERE type IN ('app_start', 'app_stop', 'blocked_app') AND ts >= ? AND ts < ?
+                WHERE type IN ('app_start', 'app_stop') AND ts >= ? AND ts < ?
                 GROUP BY subject
                 ORDER BY duration_sec DESC, count DESC, subject ASC
                 LIMIT ?;
@@ -402,17 +410,56 @@ class AgentDatabase:
             domains = conn.execute("""
                 SELECT subject,
                        COUNT(*) AS count,
-                       SUM(CASE WHEN type = 'blocked_domain' THEN 1 ELSE 0 END) AS blocked_count
+                       0 AS blocked_count
                 FROM event_queue
-                WHERE type IN ('domain_query', 'blocked_domain') AND ts >= ? AND ts < ?
+                WHERE type = 'domain_query' AND ts >= ? AND ts < ?
                 GROUP BY subject
                 ORDER BY count DESC, subject ASC
+                LIMIT ?;
+            """, (since, until, limit)).fetchall()
+            blocked_row = conn.execute("""
+                SELECT COUNT(*) AS cnt
+                FROM event_queue
+                WHERE type IN ('blocked_app', 'blocked_domain') AND ts >= ? AND ts < ?;
+            """, (since, until)).fetchone()
+            recent_blocks = conn.execute("""
+                SELECT subject,
+                       type,
+                       COUNT(*) AS count,
+                       MAX(ts) AS last_ts
+                FROM event_queue
+                WHERE type IN ('blocked_app', 'blocked_domain') AND ts >= ? AND ts < ?
+                GROUP BY subject, type
+                ORDER BY last_ts DESC, count DESC, subject ASC
                 LIMIT ?;
             """, (since, until, limit)).fetchall()
         return {
             "top_apps": [dict(r) for r in apps],
             "top_domains": [dict(r) for r in domains],
+            "blocked_today": int(blocked_row["cnt"]) if blocked_row else 0,
+            "recent_blocks": [
+                {
+                    "subject": r["subject"],
+                    "kind": "app" if r["type"] == "blocked_app" else "domain",
+                    "count": int(r["count"]),
+                    "last_ts": r["last_ts"],
+                }
+                for r in recent_blocks
+            ],
         }
+
+    # --- 2b. Executed urgent commands ---
+    def mark_command_executed(self, command_id: str, keep: int = 512) -> None:
+        with self.get_connection() as conn:
+            conn.execute("INSERT OR IGNORE INTO executed_commands VALUES (?, ?);",
+                         (command_id, datetime.now(timezone.utc).isoformat()))
+            conn.execute("""DELETE FROM executed_commands WHERE rowid NOT IN
+                            (SELECT rowid FROM executed_commands ORDER BY rowid DESC LIMIT ?);""", (keep,))
+
+    def get_executed_command_ids(self) -> list[str]:
+        with self.get_connection() as conn:
+            return [r["command_id"] for r in
+                    conn.execute("SELECT command_id FROM executed_commands ORDER BY rowid;")]
 
     # --- 3. Daily Usage State Methods ---
     def get_daily_usage(self, date_local: str) -> dict[str, Any] | None:

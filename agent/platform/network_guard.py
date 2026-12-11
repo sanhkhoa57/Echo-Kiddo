@@ -13,6 +13,7 @@ import logging
 import os
 import subprocess
 import sys
+import threading
 from typing import List, Dict, Any, Optional
 
 logger = logging.getLogger("OGK.NetworkGuard")
@@ -25,6 +26,7 @@ except ImportError:  # pragma: no cover - non-Windows
 
 LOOPBACK_V4 = "127.0.0.1"
 LOOPBACK_V6 = "::1"
+NETSH_TIMEOUT_SEC = 15  # a hung netsh must not block the shutdown that gives DNS back
 
 _NET_CLASS = r"SYSTEM\CurrentControlSet\Control\Network\{4D36E972-E325-11CE-BFC1-08002BE10318}"
 _TCPIP4 = r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces"
@@ -105,6 +107,7 @@ def _netsh(args: str) -> bool:
         return True
     try:
         res = subprocess.run(f"netsh {args}", capture_output=True, text=True, check=False,
+                             timeout=NETSH_TIMEOUT_SEC,
                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         if res.returncode != 0:
             logger.warning("netsh %s failed: %s", args, (res.stdout or res.stderr).strip())
@@ -125,6 +128,58 @@ class NetworkDnsGuard:
         self.db = db
         # Set by the service once the proxy also listens on [::1]:53
         self.lock_ipv6: bool = False
+        # Locking and restoring run on different threads: one at a time, and nothing is
+        # locked again once the service is shutting down
+        self._op_lock = threading.RLock()
+        self.shutting_down: bool = False
+
+    def _snapshot_entries(self) -> List[Dict[str, Any]]:
+        try:
+            data = json.loads(self.db.get_snapshot("NETWORK_DNS")["data_json"])
+            return data if isinstance(data, list) else []
+        except Exception:
+            return []
+
+    @staticmethod
+    def _same_adapter(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
+        """By GUID: a replacement adapter may take over the old one's name."""
+        if a.get("guid") and b.get("guid"):
+            return a["guid"] == b["guid"]
+        return a.get("name") == b.get("name")
+
+    def _remember_adapters(self, adapters: List[Dict[str, Any]]) -> None:
+        """Called before every lock: no adapter is changed without a record of how it was.
+        One plugged in after the snapshot (USB Ethernet, phone tethering) is added to it."""
+        if not self.db:
+            return
+        if not self.db.has_active_snapshot("NETWORK_DNS"):
+            self.db.save_snapshot("NETWORK_DNS", json.dumps(adapters))
+            return
+        snapshot = self._snapshot_entries()
+        new = [a for a in adapters if not any(self._same_adapter(a, s) for s in snapshot)]
+        if new:
+            self.db.save_snapshot("NETWORK_DNS", json.dumps(snapshot + new))
+            logger.info("Added %d new interface(s) to the NETWORK_DNS snapshot", len(new))
+
+    def restore_if_locked(self) -> bool:
+        """Restores DNS if an adapter still points at the proxy. Waits for a lock in progress:
+        checking earlier would miss the adapter netsh is about to change."""
+        with self._op_lock:
+            return self.is_locked_to_loopback() and self.restore_original_dns()
+
+    def is_locked_to_loopback(self) -> bool:
+        """True when an adapter still points at the local proxy (e.g. after a crash)."""
+        return any(LOOPBACK_V4 in (a.get("dns") or []) or LOOPBACK_V6 in (a.get("dns6_static") or [])
+                   for a in self._get_current_adapters_config())
+
+    def current_dhcp_upstreams(self) -> List[str]:
+        """DNS servers of the network the PC is on now. Windows keeps the DHCP value up to
+        date even while the adapter itself is locked to the proxy. An adapter that had its own
+        static DNS is left out: the DHCP value was deliberately not used there."""
+        static = [s for s in self._snapshot_entries() if not s.get("dhcp", True)]
+        return [ip for a in self._get_current_adapters_config()
+                if not any(self._same_adapter(a, s) for s in static)
+                for ip in a.get("dhcp_dns", []) if ":" not in ip and not ip.startswith("127.")]
 
     def capture_and_save_snapshot(self) -> List[Dict[str, Any]]:
         """
@@ -180,6 +235,7 @@ class NetworkDnsGuard:
                         "dhcp": not static4,
                         "dns": static4 or dhcp4,
                         "dns6_static": static6,
+                        "dhcp_dns": dhcp4,
                     })
         except OSError as e:
             logger.debug("Failed to read adapter DNS from registry: %s", e)
@@ -228,12 +284,17 @@ class NetworkDnsGuard:
             logger.debug("Non-windows environment: skipping netsh DNS lock.")
             return True
 
-        for adapter in self._get_current_adapters_config():
-            name = adapter.get("name", "")
-            if _skip_adapter(name):
-                continue
-            if self._lock_adapter(name):
-                logger.info("Locked adapter '%s' DNS to %s", name, LOOPBACK_V4)
+        with self._op_lock:
+            adapters = self._get_current_adapters_config()
+            self._remember_adapters(adapters)
+            for adapter in adapters:
+                name = adapter.get("name", "")
+                if _skip_adapter(name):
+                    continue
+                if self.shutting_down:
+                    return False
+                if self._lock_adapter(name):
+                    logger.info("Locked adapter '%s' DNS to %s", name, LOOPBACK_V4)
 
         flush_dns_cache()
         return True
@@ -245,12 +306,19 @@ class NetworkDnsGuard:
         """
         if not _IS_WINDOWS:
             return False
+        with self._op_lock:
+            return self._relock_changed_adapters()
 
+    def _relock_changed_adapters(self) -> bool:
         tampered = False
-        for adapter in self._get_current_adapters_config():
+        adapters = self._get_current_adapters_config()
+        self._remember_adapters(adapters)
+        for adapter in adapters:
             name = adapter.get("name", "")
             if _skip_adapter(name):
                 continue
+            if self.shutting_down:
+                return tampered
             dns_list = adapter.get("dns", [])
             v4_bad = adapter.get("dhcp", True) or dns_list != [LOOPBACK_V4]
             v6_static = adapter.get("dns6_static", [])
@@ -268,6 +336,10 @@ class NetworkDnsGuard:
 
     def restore_original_dns(self) -> bool:
         """Restores network adapters to their initial state from the snapshot."""
+        with self._op_lock:
+            return self._restore_original_dns()
+
+    def _restore_original_dns(self) -> bool:
         if not self.db:
             logger.error("No database reference to restore NETWORK_DNS snapshot")
             return False
@@ -330,8 +402,12 @@ class NetworkDnsGuard:
                 for i, sec in enumerate(v6[1:], start=2):
                     ok = _netsh(f"interface ipv6 add dnsservers name={n} address={sec} index={i} validate=no") and ok
             else:
-                # Best effort: fails harmlessly on adapters where IPv6 is unbound
-                _netsh(f"interface ipv6 set dnsservers name={n} source=dhcp")
+                # Fails harmlessly on adapters where IPv6 is unbound, but not if the adapter
+                # still points at our proxy: then the snapshot is still needed
+                if not _netsh(f"interface ipv6 set dnsservers name={n} source=dhcp"):
+                    guid = adapter.get("guid")
+                    if guid and LOOPBACK_V6 in _split_servers(_reg_value(_TCPIP6, guid, "NameServer")):
+                        ok = False
             success = success and ok
 
         flush_dns_cache()

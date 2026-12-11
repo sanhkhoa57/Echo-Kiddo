@@ -1,5 +1,6 @@
 """Commands Router (/api/v1/commands)."""
 import json
+from datetime import datetime, timezone
 from typing import Annotated, Any
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict, Field
@@ -14,6 +15,7 @@ from server.auth.dependencies import (
     get_child_for_parent,
 )
 from server.services.command_hub import command_hub
+from server.routers.heartbeat import apply_command_to_live_usage
 
 router = APIRouter(prefix="/api/v1/commands", tags=["Commands"])
 
@@ -50,6 +52,15 @@ async def send_urgent_command(
             detail=f"Lệnh không hợp lệ. Chỉ chấp nhận: {', '.join(sorted(VALID_COMMANDS))}",
         )
 
+    # Checked before anything is queued: the agent cannot execute a malformed duration
+    for name in ("bonus_seconds", "duration_seconds"):
+        value = payload.params.get(name)
+        if name in payload.params and (type(value) is not int or not 0 < value <= 86400):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Tham số {name} phải là số giây từ 1 đến 86400.",
+            )
+
     # Anti-IDOR: ensures child belongs to parent
     child = get_child_for_parent(payload.child_id, db, current_user)
     client_ip = request.client.host if request.client else "127.0.0.1"
@@ -81,9 +92,11 @@ async def send_urgent_command(
         new_value_json=json.dumps({"command": payload.command, "params": payload.params}, ensure_ascii=False),
     )
     db.add(audit)
+    sent_at = datetime.now(timezone.utc)
     accepted = await command_hub.send_commands(
         [dev.id for dev in devices], payload.command, payload.params, db=db,
     )
+    apply_command_to_live_usage([dev.id for dev in devices], payload.command, payload.params, sent_at)
 
     return {
         "status": "DISPATCHED",

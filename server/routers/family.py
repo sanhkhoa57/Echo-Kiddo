@@ -24,7 +24,7 @@ from server.routers.reports import (
 from server.schemas.child import ChildCreate, ChildResponse
 from server.schemas.event import format_utc_ts
 from server.services.command_hub import command_hub
-from server.routers.heartbeat import LIVE_USAGE
+from server.routers.heartbeat import LIVE_USAGE, apply_command_to_live_usage
 from server.services.policy_service import create_default_policy_for_child
 
 router = APIRouter(prefix="/api/v1", tags=["Family"])
@@ -154,6 +154,7 @@ async def approve_request(
     ))
     devices = db.query(Device).filter(Device.child_id == child.id, Device.token_revoked == 0).all()
     targets = [d for d in devices if d.id == req.device_id] or devices
+    sent_at = datetime.now(timezone.utc)
     try:
         accepted = await command_hub.send_commands(
             [dev.id for dev in targets], "ADD_TIME_15M", {"bonus_seconds": BONUS_SECONDS}, db=db,
@@ -163,6 +164,8 @@ async def approve_request(
             status_code=status.HTTP_409_CONFLICT,
             detail="Yêu cầu này đã được duyệt trước đó.",
         ) from None
+    apply_command_to_live_usage([dev.id for dev in targets], "ADD_TIME_15M",
+                                {"bonus_seconds": BONUS_SECONDS}, sent_at)
     dispatched = [{"device_id": device_id, "command_id": cmd["command_id"]}
                   for device_id, cmd in accepted.items()]
 

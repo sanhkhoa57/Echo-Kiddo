@@ -168,9 +168,12 @@ def build_child_report(child: Child, db: Session) -> dict:
     daily_blocked = {d.isoformat(): 0 for d in days}
     app_usage: Counter = Counter()
     domain_queries: Counter = Counter()
+    today_app_usage: Counter = Counter()
+    today_domain_queries: Counter = Counter()
     category_sec: Counter = Counter()
     blocked_subjects: Counter = Counter()
     recent_blocks: list[dict] = []
+    today_recent_blocks: list[dict] = []
     blocked_total = 0
     blocked_today = 0
     today_active_sec = 0
@@ -191,20 +194,26 @@ def build_child_report(child: Child, db: Session) -> dict:
             category_sec[app_category.get(evt.subject.lower(), "unclassified")] += evt.duration_sec
             if day_key == today_key:
                 today_active_sec += evt.duration_sec
+                today_app_usage[evt.subject] += evt.duration_sec
         elif evt.type == "domain_query":
             domain_queries[evt.subject] += 1
+            if day_key == today_key:
+                today_domain_queries[evt.subject] += 1
         elif evt.type in BLOCK_TYPES:
             blocked_total += 1
             daily_blocked[day_key] += 1
             blocked_subjects[evt.subject] += 1
+            block_item = {
+                "subject": evt.subject,
+                "kind": "app" if evt.type == "blocked_app" else "domain",
+                "local_time": local_dt.strftime("%d/%m %H:%M"),
+            }
             if day_key == today_key:
                 blocked_today += 1
+                if len(today_recent_blocks) < 8:
+                    today_recent_blocks.append(block_item)
             if len(recent_blocks) < 8:
-                recent_blocks.append({
-                    "subject": evt.subject,
-                    "kind": "app" if evt.type == "blocked_app" else "domain",
-                    "local_time": local_dt.strftime("%d/%m %H:%M"),
-                })
+                recent_blocks.append(block_item)
 
     top_apps = [
         {"subject": k, "duration_sec": v, "category": app_category.get(k.lower(), "unclassified")}
@@ -213,6 +222,14 @@ def build_child_report(child: Child, db: Session) -> dict:
     top_domains = [
         {"subject": k, "queries": v, "count": v, "category": classify_domain(k, domain_rules)}
         for k, v in domain_queries.most_common(10)
+    ]
+    today_top_apps = [
+        {"subject": k, "duration_sec": v, "category": app_category.get(k.lower(), "unclassified")}
+        for k, v in today_app_usage.most_common(10)
+    ]
+    today_top_domains = [
+        {"subject": k, "queries": v, "count": v, "category": classify_domain(k, domain_rules)}
+        for k, v in today_domain_queries.most_common(10)
     ]
     category_breakdown = {c: category_sec.get(c, 0) for c in CATEGORIES if category_sec.get(c, 0) > 0}
 
@@ -244,8 +261,11 @@ def build_child_report(child: Child, db: Session) -> dict:
         "top_apps": top_apps,  # alias
         "top_10_domains": top_domains,
         "top_domains": top_domains,  # alias
+        "today_top_apps": today_top_apps,
+        "today_top_domains": today_top_domains,
         "top_blocked": [{"subject": k, "count": v} for k, v in blocked_subjects.most_common(5)],
         "recent_blocks": recent_blocks,
+        "today_recent_blocks": today_recent_blocks,
         "pending_requests": pending,
     }
 

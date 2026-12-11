@@ -798,7 +798,7 @@ def build_report() -> Path:
     doc.add_heading("CHƯƠNG 7. KIỂM THỬ", level=1)
     doc.add_heading("7.1. Chiến lược kiểm thử", level=2)
     para(doc,
-         f"Bộ kiểm thử gồm {n_tests} ca, chạy bằng pytest trong khoảng 15 giây, không cần quyền admin và không chạm vào cấu hình thật "
+         f"Bộ kiểm thử gồm {n_tests} ca, chạy bằng pytest trong khoảng 40 giây, không cần quyền admin và không chạm vào cấu hình thật "
          "của máy: mọi CSDL nằm trong thư mục tạm, agent nói chuyện với ứng dụng FastAPI qua httpx.ASGITransport, các thành phần sửa DNS "
          "và registry được thay bằng mock. Nhờ vậy giảng viên chạy được ngay sau khi cài theo README.")
     add_table(doc, ["Tệp kiểm thử", "Phạm vi"], [
@@ -817,6 +817,8 @@ def build_report() -> Path:
         ["test_install_hardening.py", "Tác vụ LocalSystem không giới hạn 72 giờ, DACL named pipe (không cho tạo instance giả), gỡ cài đặt xoá tác vụ trước, giữ agent.db khi khôi phục DNS thất bại, từ chối thư mục cha mà tài khoản thường đổi tên được"],
         ["test_setup_window.py", "Mở lại cửa sổ Cài đặt & Kết nối (lệnh setup, menu Khay qua UAC, lối tắt Desktop và Start Menu, gỡ lối tắt cũ), thẻ trạng thái kết nối chỉ hiện tên máy chủ và đuôi mã thiết bị, ghép đôi lại cần PIN phụ huynh (cả lệnh enroll), đổi server bắt buộc có mã ghép đôi mới, ghi lại danh tính mới sau khi dừng agent cũ, gỡ cài đặt không bỏ sót Khay đã mở cửa sổ"],
         ["test_phase1_policy_sync.py", "Hợp đồng HMAC 9 trường giữa máy chủ và agent, enroll và lưu định danh, IPC Tray, duyệt yêu cầu, ghim chứng chỉ"],
+        ["test_child_view_sync.py", "Số phút đã dùng, phút thưởng và trạng thái tạm nghỉ khớp nhau giữa Tray, Dashboard và màn hình của trẻ"],
+        ["test_stability_review.py", "Không để card mạng trỏ vào proxy đã chết (sập giữa chừng, dừng khi đang khóa, cắm card mạng mới), không cộng trùng giờ khi lệnh gửi lại, tạm nghỉ 2 giờ nới cả ứng dụng và trang web"],
         ["test_integration_scenarios.py", "5 kịch bản tích hợp đầu-cuối"],
         ["benchmark_m4.py", "Bài đo M4 chạy ở chế độ ngoại tuyến như một ca kiểm thử"],
     ], [2.2, 4.3])

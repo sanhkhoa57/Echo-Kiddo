@@ -32,6 +32,7 @@ from agent.ui import theme as ui_theme
 logger = logging.getLogger("OGK.TrayApp")
 
 POLL_INTERVAL_SEC = 2.0
+BLOCK_QUEUE_MAX = 5           # block notices waiting behind the one on screen
 # Lock reasons for which the tray locks the Windows session (grace period is not a lock)
 HARD_LOCK_REASONS = {"DAILY_LIMIT_REACHED", "OUTSIDE_ALLOWED_SCHEDULE", "MANUAL_LOCK"}
 
@@ -258,20 +259,29 @@ class TrayApplication:
         self.poll_interval: float = POLL_INTERVAL_SEC
         self.top_apps: List[Dict[str, Any]] = []
         self.top_domains: List[Dict[str, Any]] = []
+        self.blocked_today: int = 0
+        self.today_blocks: List[Dict[str, Any]] = []
         self.lock_reason: str = ""
         self.unprotected_halt: bool = False
 
         # State cache from service
         self.remaining_sec: int = 3600
         self.used_total_sec: int = 0
+        self.daily_limit_sec: Optional[int] = None
+        self.bonus_sec: int = 0
         self.is_locked: bool = False
         self.is_parent_paused: bool = False
+        self.parent_pause_remaining_sec: int = 0
         self.last_warning_shown: Optional[str] = None
         self.grace_window_open: bool = False
-        self._block_popup_gate = threading.Lock()
+        # Block notices: one window at a time; later ones wait in a short queue
+        self._block_lock = threading.Lock()
+        self._block_showing: Optional[str] = None
+        self._block_queue: List[Tuple[str, str]] = []
 
         # Eye rest tracking (20-20-20 rule)
         self.last_eye_break_time: float = time.time()
+        self._eye_break_open: bool = False
 
     def _send(self, envelope: IpcEnvelope):
         """Sends one envelope to OGK-Service; works with send_envelope() or send_request()."""
@@ -344,14 +354,26 @@ class TrayApplication:
         and block-explanation windows the service asks for."""
         self.remaining_sec = int(status.get("remaining_sec", self.remaining_sec) or 0)
         self.used_total_sec = int(status.get("used_total_sec", self.used_total_sec) or 0)
+        if "daily_limit_sec" in status and status.get("daily_limit_sec") is not None:
+            self.daily_limit_sec = max(0, int(status.get("daily_limit_sec") or 0))
+        if "bonus_sec" in status and status.get("bonus_sec") is not None:
+            self.bonus_sec = max(0, int(status.get("bonus_sec") or 0))
         self.is_locked = bool(status.get("is_locked", False))
         self.is_parent_paused = bool(status.get("is_parent_paused", False))
+        if "parent_pause_remaining_sec" in status and status.get("parent_pause_remaining_sec") is not None:
+            self.parent_pause_remaining_sec = max(0, int(status.get("parent_pause_remaining_sec") or 0))
+        elif not self.is_parent_paused:
+            self.parent_pause_remaining_sec = 0
         self.lock_reason = str(status.get("lock_reason") or "")
         self.unprotected_halt = bool(status.get("unprotected_halt", False))
         if isinstance(status.get("top_apps"), list):
             self.top_apps = status["top_apps"]
         if isinstance(status.get("top_domains"), list):
             self.top_domains = status["top_domains"]
+        if "blocked_today" in status and status.get("blocked_today") is not None:
+            self.blocked_today = max(0, int(status.get("blocked_today") or 0))
+        if isinstance(status.get("today_blocks"), list):
+            self.today_blocks = status["today_blocks"]
 
         # Service restarted and lost track of us: confirm again, but only with a real icon
         if status.get("tray_registered") is False and self.icon_visible:
@@ -396,12 +418,74 @@ class TrayApplication:
             return "warning"
         return "active"
 
+    @staticmethod
+    def _fmt_minutes(minutes: float) -> str:
+        total = max(0, int(round(minutes)))
+        hours, mins = divmod(total, 60)
+        if hours and mins:
+            return f"{hours} giờ {mins} phút"
+        if hours:
+            return f"{hours} giờ"
+        return f"{mins} phút"
+
+    def build_transparency_summary(self) -> Dict[str, Any]:
+        """Computes the child transparency summary matching Dashboard /child-view."""
+        used_min = max(0, int(round(self.used_total_sec / 60)))
+        if self.daily_limit_sec is not None:
+            limit_min = max(0, int(round(self.daily_limit_sec / 60)))
+            remain_min = max(0, limit_min - used_min)
+        elif self.is_parent_paused:
+            limit_min = 0
+            remain_min = 0
+        else:
+            remain_min = max(0, self.remaining_sec) // 60
+            limit_min = used_min + remain_min
+
+        over = bool(limit_min) and used_min >= limit_min
+        if self.is_parent_paused:
+            pause_min = (
+                max(1, (self.parent_pause_remaining_sec + 59) // 60)
+                if self.parent_pause_remaining_sec > 0
+                else 0
+            )
+            if pause_min:
+                headline = f"Bố mẹ đang tạm mở máy (còn {self._fmt_minutes(pause_min)})."
+            else:
+                headline = "Bố mẹ đang tạm mở máy."
+        elif limit_min <= 0:
+            headline = "Hôm nay em không có giờ dùng máy."
+        elif over:
+            headline = "Hôm nay em hết giờ rồi. Em nhớ lưu bài nhé."
+        else:
+            headline = f"Em còn {self._fmt_minutes(remain_min)} hôm nay."
+
+        bonus_min = max(0, self.bonus_sec // 60)
+        if limit_min > 0:
+            bonus_note = f" (gồm +{bonus_min} phút thưởng)" if bonus_min > 0 else ""
+            subline = f"Em đã dùng {used_min} / {limit_min} phút{bonus_note}"
+        else:
+            subline = f"Em đã dùng {used_min} phút hôm nay"
+
+        return {
+            "headline": headline,
+            "subline": subline,
+            "used_min": used_min,
+            "limit_min": limit_min,
+            "remain_min": remain_min,
+            "over": over,
+            "is_parent_paused": self.is_parent_paused,
+            "blocked_today": self.blocked_today,
+        }
+
     def build_tooltip(self) -> str:
         if self.unprotected_halt:
             return f"{APP_NAME} - Đang tạm dừng bảo vệ"
         if self.lock_reason == "UNPAIRED":
             return f"{APP_NAME} - Máy đã được gỡ khỏi tài khoản bố mẹ, không còn giới hạn"
         if self.is_parent_paused:
+            if self.parent_pause_remaining_sec > 0:
+                pause_min = max(1, (self.parent_pause_remaining_sec + 59) // 60)
+                return f"{APP_NAME} - Bố mẹ đang tạm mở (còn {self._fmt_minutes(pause_min)})"
             return f"{APP_NAME} - Bố mẹ đang cho tạm nghỉ"
         if self.is_locked:
             return f"{APP_NAME} - Đã hết giờ / ngoài khung giờ"
@@ -589,7 +673,7 @@ class TrayApplication:
                 wraplength=480, pady=(0, 10),
             )
 
-            countdown_var = tk.StringVar(value="60")
+            countdown_var = tk.StringVar(master=win, value="60")
             tk.Label(body, textvariable=countdown_var, font=ui_theme.ui_font(win, 40, "bold"),
                      fg=ui_theme.AMBER_INK, bg=ui_theme.PAPER).pack(anchor="w")
             ui_theme.body_text(body, "giây trước khi máy khóa màn hình", size=9, color=ui_theme.INK_3, pady=(0, 6))
@@ -655,16 +739,25 @@ class TrayApplication:
                 subtitle="Bố mẹ và em cùng xem chung những con số này.",
             )
 
-            used_min = self.used_total_sec // 60
-            remain_min = max(0, self.remaining_sec) // 60
-            total_min = used_min + remain_min
+            summary = self.build_transparency_summary()
+            used_min = summary["used_min"]
+            limit_min = summary["limit_min"]
 
-            ui_theme.body_text(body, f"Em còn {remain_min} phút hôm nay.", wraplength=570, size=22, bold=True)
-            ui_theme.body_text(body, f"Em đã dùng {used_min} / {total_min} phút", size=10,
+            ui_theme.body_text(body, summary["headline"], wraplength=570, size=22, bold=True)
+            ui_theme.body_text(body, summary["subline"], size=10,
                                color=ui_theme.INK_3, pady=(2, 8))
-            today_bar = ui_theme.ProgressBar(body, width=580, height=8)
-            today_bar.set(used_min / total_min if total_min else 1.0, None if remain_min else ui_theme.RED)
-            today_bar.pack(anchor="w", pady=(0, 14))
+            if limit_min > 0:
+                today_bar = ui_theme.ProgressBar(body, width=580, height=8)
+                bar_color = ui_theme.RED if (summary["over"] and not summary["is_parent_paused"]) else None
+                today_bar.set(min(1.0, used_min / limit_min), bar_color)
+                today_bar.pack(anchor="w", pady=(0, 8))
+            ui_theme.body_text(
+                body,
+                f"{summary['blocked_today']} lần chặn hôm nay",
+                size=9,
+                color=ui_theme.INK_2,
+                pady=(0, 12),
+            )
             tk.Frame(body, bg=ui_theme.RULE, height=1).pack(fill="x", pady=(0, 14))
 
             # Top apps / websites of today (exe names and site names only)
@@ -712,6 +805,37 @@ class TrayApplication:
             _column(lists, "Ứng dụng hôm nay", app_rows, (0, 14))
             _column(lists, "Trang web hôm nay", dom_rows, (0, 0))
 
+            if self.today_blocks:
+                tk.Frame(body, bg=ui_theme.RULE, height=1).pack(fill="x", pady=(10, 10))
+                tk.Label(
+                    body,
+                    text="Những lần bị chặn hôm nay",
+                    font=ui_theme.ui_font(win, 10, "bold"),
+                    fg=ui_theme.INK,
+                    bg=ui_theme.PAPER,
+                    anchor="w",
+                ).pack(fill="x", pady=(0, 6))
+                for blk in self.today_blocks[:4]:
+                    b_row = tk.Frame(body, bg=ui_theme.PAPER)
+                    b_row.pack(fill="x", pady=1)
+                    kind_txt = "Ứng dụng" if blk.get("kind") == "app" else "Trang web"
+                    cnt = int(blk.get("count") or 1)
+                    tk.Label(
+                        b_row,
+                        text=str(blk.get("subject", "")),
+                        font=ui_theme.ui_font(win, 9, "bold"),
+                        fg=ui_theme.INK,
+                        bg=ui_theme.PAPER,
+                        anchor="w",
+                    ).pack(side="left")
+                    tk.Label(
+                        b_row,
+                        text=f"{kind_txt} · {cnt} lần",
+                        font=ui_theme.ui_font(win, 9),
+                        fg=ui_theme.RED_DEEP,
+                        bg=ui_theme.PAPER,
+                    ).pack(side="right")
+
             # Transparency explanation
             note = ui_theme.callout(
                 body,
@@ -735,9 +859,20 @@ class TrayApplication:
         if self.headless:
             logger.info("[HEADLESS BLOCK NOTIFICATION] Blocked %s: %s", subject, reason)
             return
-        # Only one notice window at a time: never a pile of identical dialogs
-        if not self._block_popup_gate.acquire(blocking=False):
-            return
+        # One notice window at a time. A block that arrives meanwhile waits its turn instead
+        # of being dropped (never block silently), unless that app/site is already on screen
+        # or already waiting.
+        with self._block_lock:
+            if self._block_showing is not None:
+                waiting = {s for s, _ in self._block_queue}
+                if (subject != self._block_showing and subject not in waiting
+                        and len(self._block_queue) < BLOCK_QUEUE_MAX):
+                    self._block_queue.append((subject, reason))
+                return
+            self._block_showing = subject
+        self._open_block_window(subject, reason)
+
+    def _open_block_window(self, subject: str, reason: str) -> None:
         shown_reason = block_reason_vi(reason)
 
         def _popup():
@@ -761,16 +896,31 @@ class TrayApplication:
         def _guarded() -> None:
             try:
                 _popup()
+            except Exception as e:
+                logger.error("Block notice window failed: %s", e)
             finally:
-                self._block_popup_gate.release()
+                self._block_notice_closed()
 
         threading.Thread(target=_guarded, daemon=True).start()
+
+    def _block_notice_closed(self) -> None:
+        """Shows the next waiting block notice, if any."""
+        with self._block_lock:
+            if not self._block_queue:
+                self._block_showing = None
+                return
+            subject, reason = self._block_queue.pop(0)
+            self._block_showing = subject
+        self._open_block_window(subject, reason)
 
     def show_eye_break_reminder(self) -> None:
         """Displays 20-20-20 eye rest reminder card (FR-F3-07)."""
         if self.headless:
             logger.info("[HEADLESS EYE BREAK] 20-20-20 eye break reminder")
             return
+        if self._eye_break_open:
+            return
+        self._eye_break_open = True
 
         def _popup():
             win, body = ui_theme.make_window(
@@ -790,7 +940,15 @@ class TrayApplication:
             ui_theme.center(win)
             win.mainloop()
 
-        threading.Thread(target=_popup, daemon=True).start()
+        def _guarded() -> None:
+            try:
+                _popup()
+            except Exception as e:
+                logger.error("Eye break window failed: %s", e)
+            finally:
+                self._eye_break_open = False
+
+        threading.Thread(target=_guarded, daemon=True).start()
 
     def start_background_loop(self, announce_ready: bool = True) -> None:
         """Background thread: confirms the tray to the service, then every 2 seconds polls
@@ -810,7 +968,9 @@ class TrayApplication:
 
                 # 2. Check eye break (every 20 minutes / 1200s)
                 now = time.time()
-                if now - self.last_eye_break_time >= 1200:
+                if (get_user_idle_seconds() or 0) >= 300:
+                    self.last_eye_break_time = now  # nobody at the screen: the eyes are resting
+                elif now - self.last_eye_break_time >= 1200:
                     self.last_eye_break_time = now
                     self.show_eye_break_reminder()
 

@@ -193,14 +193,14 @@ def test_sync_loop_retries_quickly_then_settles(monkeypatch):
 
     delays = []
 
-    async def _sleep(sec):
+    async def _wait(sec):
         delays.append(sec)
         if not outcomes:
             client._running = False
 
     client.send_heartbeat = _heartbeat
     client.upload_event_batch = _upload
-    monkeypatch.setattr(sc.asyncio, "sleep", _sleep)
+    monkeypatch.setattr(client, "_wait_next_sync", _wait)
     client._running = True
     asyncio.run(client._sync_worker_loop())
     assert delays == [3.0, 6.0, 60.0, 60.0]

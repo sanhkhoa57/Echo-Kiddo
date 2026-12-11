@@ -100,7 +100,12 @@ def is_windows_component(exe_path: str) -> bool:
     # Windows' own Store packages (widgets, security UI). Games from the Store are not these.
     return any(path.startswith(base + "/windowsapps/" + prefix)
                for base in program_dirs
-               for prefix in ("microsoftwindows.", "microsoft.windows.", "microsoft.sechealthui"))
+               for prefix in (
+                   "microsoftwindows.",
+                   "microsoft.windows.",
+                   "microsoft.sechealthui",
+                   "microsoft.widgetsplatformruntime",
+               ))
 
 
 def get_process_session_id(pid: int) -> Optional[int]:
@@ -154,29 +159,20 @@ def extract_pe_original_filename(exe_path: str) -> Optional[str]:
         return None
 
     try:
-        info = win32api.GetFileVersionInfo(exe_path, "\\")
-        # Try language/codepage translations first
-        try:
-            translations = win32api.VerQueryValue(info, "\\VarFileInfo\\Translation")
-            if translations:
-                lang, codepage = translations[0]
-                str_path = f"\\StringFileInfo\\{lang:04x}{codepage:04x}\\OriginalFilename"
-                orig = win32api.VerQueryValue(info, str_path)
-                if orig:
-                    return str(orig).strip()
-        except Exception:
-            pass
-
-        # Fallback to standard language blocks
-        for sub in ("040904b0", "040904e4", "000004b0", "04090000"):
-            try:
-                orig = win32api.VerQueryValue(info, f"\\StringFileInfo\\{sub}\\OriginalFilename")
-                if orig:
-                    return str(orig).strip()
-            except Exception:
-                pass
+        translations = win32api.GetFileVersionInfo(exe_path, "\\VarFileInfo\\Translation") or ()
+        blocks = [f"{lang:04x}{codepage:04x}" for lang, codepage in translations]
     except Exception:
-        pass
+        blocks = []
+    # The file's own language first, then the standard language blocks
+    for block in blocks + ["040904b0", "040904e4", "000004b0", "04090000"]:
+        try:
+            orig = win32api.GetFileVersionInfo(exe_path, f"\\StringFileInfo\\{block}\\OriginalFilename")
+        except Exception:
+            continue
+        name = str(orig or "").strip()
+        if name:
+            # Localised Windows programs report their language file, e.g. NOTEPAD.EXE.MUI
+            return name[:-4] if name.lower().endswith(".mui") else name
     return None
 
 
@@ -306,6 +302,13 @@ class AppController:
                 elif proc_name in rule_by_exe:
                     matched_rule = rule_by_exe[proc_name]
 
+                # Services (session 0) are never the child's program, whatever the rule says
+                session_id = None
+                if matched_rule or is_locked:
+                    session_id = get_process_session_id(proc.info['pid'])
+                    if session_id == 0:
+                        continue
+
                 is_blocked = False
                 reason = ""
                 category = matched_rule.get("category", "unclassified") if matched_rule else "unclassified"
@@ -327,8 +330,7 @@ class AppController:
                 # Check global lock: only the child's own programs in the interactive session,
                 # never services running in session 0.
                 if not is_blocked and is_locked and not is_windows_component(exe_path):
-                    session_id = get_process_session_id(proc.info['pid'])
-                    if session_id is not None and session_id != 0:
+                    if session_id is not None:
                         is_blocked = True
                         reason = LOCK_BLOCK_REASON
 
@@ -422,6 +424,10 @@ IGNORED_FOREGROUND_EXES = {
 }
 
 
+# The service updates the tracker every 1-3 s; a longer silence means the PC slept
+USAGE_MAX_GAP_SEC = 90.0
+
+
 class AppUsageTracker:
     """Tracks foreground application usage and emits strict 7-field app_start/app_stop events (FR-F3-01).
 
@@ -437,6 +443,7 @@ class AppUsageTracker:
         self.flush_interval_sec = max(5.0, float(flush_interval_sec))
         self.current_app: Optional[str] = None
         self._segment_start_mono: Optional[float] = None
+        self._last_update_mono: Optional[float] = None
         self._last_policy_id: str = "1"
 
     def _emit(self, event_type: str, subject: str, policy_id: str, duration_sec: int = 0) -> None:
@@ -471,6 +478,15 @@ class AppUsageTracker:
         """Advances active foreground session tracking."""
         now = time.monotonic() if now_mono is None else float(now_mono)
         target_app = self._clean_app_name(foreground_app) if is_active else None
+
+        # Sleep / hibernate is not use: end the open segment where it was last seen
+        last, self._last_update_mono = self._last_update_mono, now
+        if last is not None and now - last > USAGE_MAX_GAP_SEC and self._segment_start_mono is not None:
+            seen = int(round(last - self._segment_start_mono))
+            if self.current_app is not None and seen >= 1:
+                self._emit("app_stop", self.current_app, self._last_policy_id, duration_sec=seen)
+            self.current_app = None
+            self._segment_start_mono = None
 
         if target_app != self.current_app:
             if self.current_app is not None and self._segment_start_mono is not None:

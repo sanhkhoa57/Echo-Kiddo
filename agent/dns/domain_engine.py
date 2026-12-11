@@ -3,7 +3,7 @@ Implements O(k) Suffix Trie and O(1) HashSet domain matching, 6-category evaluat
 SafeSearch CNAME enforcement, DoH Canary blocking, and eTLD+1 normalization.
 """
 import logging
-from typing import Dict, Any, Optional, Tuple, List, Set
+from typing import Callable, Dict, Any, Optional, Tuple, List, Set
 import tldextract
 
 logger = logging.getLogger("OGK.DomainEngine")
@@ -157,6 +157,8 @@ class DomainPolicyEngine:
 
     def __init__(self, safesearch_enabled: bool = True):
         self.safesearch_enabled = safesearch_enabled
+        # Set by the service: True while the parent has paused every control
+        self.is_paused: Callable[[], bool] = lambda: False
         self.trie = SuffixTrie()
 
         # O(1) HashSets for exact match lookups
@@ -237,6 +239,11 @@ class DomainPolicyEngine:
         # 2. Check Popular DoH Endpoints -> Block to force standard DNS
         if norm_name in POPULAR_DOH_ENDPOINTS:
             return ACTION_DOH_CANARY, "DoH endpoint blocked", None
+
+        # Parent pause: no website rule and no SafeSearch. DoH stays off (above), or browsers
+        # would keep using it, and skip the filter, after the pause has ended.
+        if self.is_paused():
+            return ACTION_ALLOW, "Controls paused by parent", None
 
         # 3. Resolve allow/block decision first so explicit blocks beat SafeSearch redirects
         decision_action = ACTION_ALLOW

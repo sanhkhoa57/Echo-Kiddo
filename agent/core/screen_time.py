@@ -140,6 +140,7 @@ class ScreenTimeManager:
         self.category_used_sec: Dict[str, int] = {}
         self.bonus_sec: int = 0
         self.parent_pause_until_monotonic: float = 0.0
+        self.controls_paused_until_monotonic: float = 0.0
 
         # Server sync tracking for ADR-01 (N = 7 days)
         self.last_server_sync_utc: Optional[str] = now_utc_iso
@@ -479,14 +480,27 @@ class ScreenTimeManager:
         """Returns True if parent pause (2h) is active."""
         return self._monotonic() < self.parent_pause_until_monotonic
 
-    def activate_parent_pause(self, duration_sec: int = 7200) -> None:
-        """Activates parent pause mode (FR-F4-06, default 2 hours)."""
+    def get_parent_pause_remaining_seconds(self) -> int:
+        """Returns remaining seconds of parent pause, or 0 if not active."""
+        rem = self.parent_pause_until_monotonic - self._monotonic()
+        return max(0, int(round(rem)))
+
+    def are_controls_paused(self) -> bool:
+        """True during the parent's "Tạm nghỉ 2 giờ": app and website rules rest too."""
+        return self._monotonic() < self.controls_paused_until_monotonic
+
+    def activate_parent_pause(self, duration_sec: int = 7200, all_controls: bool = False) -> None:
+        """Lifts the time limits for a while. all_controls is the parent pause of FR-F4-06
+        (2 hours without any control); a plain unlock keeps app and website rules."""
         self.parent_pause_until_monotonic = self._monotonic() + duration_sec
+        if all_controls:
+            self.controls_paused_until_monotonic = self.parent_pause_until_monotonic
         logger.info("Parent pause activated for %d seconds", duration_sec)
 
     def cancel_parent_pause(self) -> None:
         """Cancels parent pause immediately."""
         self.parent_pause_until_monotonic = 0.0
+        self.controls_paused_until_monotonic = 0.0
 
     def add_bonus_time(self, seconds: int) -> None:
         """Adds bonus screen time for tasks or parental reward."""

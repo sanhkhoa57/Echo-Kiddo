@@ -45,7 +45,9 @@ class DeviceRefreshResponse(BaseModel):
 
 
 @router.post("/register", response_model=UserResponse, status_code=status.HTTP_201_CREATED)
+@limiter.limit("5/minute")
 def register_parent(
+    request: Request,
     payload: UserCreate,
     db: Annotated[Session, Depends(get_db)],
 ):

@@ -149,25 +149,50 @@ def _device_views(devices: list[Device], latest_version: int) -> list[dict]:
     return views
 
 
-def _live_used_min(devices: list[Device]) -> float | None:
-    """Screen time counted by the agent itself, if a device reported today."""
+def _live_device_state(devices: list[Device]) -> dict:
+    """Live screen time, bonus and parent pause of the child's most used device today.
+
+    Every agent counts its own quota, so all figures come from one device: mixing one
+    machine's usage with another one's bonus gives a balance that exists on neither."""
     tz = local_tz()
-    today = datetime.now(timezone.utc).astimezone(tz).date()
-    best = None
+    now_utc = datetime.now(timezone.utc)
+    today = now_utc.astimezone(tz).date()
+    best: dict | None = None
     for dev in devices:
         entry = LIVE_USAGE.get(dev.id)
-        seen = _parse_utc(entry["at_utc"]) if entry else None
-        if seen and seen.astimezone(tz).date() == today:
-            best = max(best or 0, entry["used_sec"])
-    return round(best / 60, 1) if best is not None else None
+        seen = _parse_utc(entry.get("at_utc")) if entry else None
+        if not seen or seen.astimezone(tz).date() != today:
+            continue
+        if best is None or entry["used_sec"] > best["used_sec"]:
+            best = entry
+    if best is None:
+        return {"used_min": None, "bonus_min": 0, "parent_paused": False, "parent_pause_remaining_min": 0}
+
+    pause_rem = 0
+    if best.get("parent_paused"):
+        since = _parse_utc(best.get("pause_at_utc")) or _parse_utc(best["at_utc"])
+        elapsed = max(0, int((now_utc - since).total_seconds()))
+        pause_rem = max(0, int(best.get("parent_pause_remaining_sec") or 0) - elapsed)
+    return {
+        "used_min": round(best["used_sec"] / 60, 1),
+        "bonus_min": int(best.get("bonus_sec") or 0) // 60,
+        "parent_paused": pause_rem > 0,
+        "parent_pause_remaining_min": (pause_rem + 59) // 60,
+    }
 
 
-def _today_view(report: dict, live_used_min: float | None) -> dict:
+def _today_view(report: dict, live_state: dict) -> dict:
     """The 'calendar leaf': today's date, which limit applies, used and remaining time."""
+    live_used_min = live_state["used_min"]
+    bonus_min = live_state["bonus_min"]
+    parent_paused = live_state["parent_paused"]
+    pause_rem_min = live_state["parent_pause_remaining_min"]
+
     tz = local_tz()
     now_local = datetime.now(timezone.utc).astimezone(tz)
     used = live_used_min if live_used_min is not None else report.get("today_active_min", 0)
-    limit = report.get("today_limit_min", 0) or 0
+    base_limit = report.get("today_limit_min", 0) or 0
+    limit = base_limit + bonus_min
     remaining = max(0, limit - used)
     pct = min(100, round(used * 100 / limit)) if limit else 0
     return {
@@ -178,12 +203,17 @@ def _today_view(report: dict, live_used_min: float | None) -> dict:
         "is_weekend": now_local.weekday() >= 5,
         "used_min": int(round(used)),
         "used_text": _fmt_minutes(used),
+        "base_limit_min": base_limit,
+        "bonus_min": bonus_min,
         "limit_min": limit,
         "limit_text": _fmt_minutes(limit),
         "remaining_min": int(round(remaining)),
         "remaining_text": _fmt_minutes(remaining),
         "pct": pct,
         "over": bool(limit) and used >= limit,
+        "parent_paused": parent_paused,
+        "parent_pause_remaining_min": pause_rem_min,
+        "parent_pause_text": _fmt_minutes(pause_rem_min) if pause_rem_min else "",
         "source_live": live_used_min is not None,
     }
 
@@ -248,6 +278,7 @@ def _empty_report() -> dict:
         "total_blocked_events": 0, "blocked_count": 0, "blocked_today": 0,
         "daily_breakdown": {}, "daily_blocked": {}, "category_breakdown": {},
         "top_10_apps": [], "top_apps": [], "top_10_domains": [], "top_domains": [],
+        "today_top_apps": [], "today_top_domains": [], "today_recent_blocks": [],
         "top_blocked": [], "recent_blocks": [], "pending_requests": [], "local_date": "",
     }
 
@@ -259,7 +290,7 @@ def _child_context(child: Child, db: Session) -> dict:
         policy = create_default_policy_for_child(child.id, db)
     devices = db.query(Device).filter(Device.child_id == child.id, Device.token_revoked == 0).all()
     report = build_child_report(child, db)
-    today = _today_view(report, _live_used_min(devices))
+    today = _today_view(report, _live_device_state(devices))
 
     weekday = datetime.now(timezone.utc).astimezone(local_tz()).weekday()
     matrix = policy.schedule_matrix_7x48 if len(policy.schedule_matrix_7x48) == 336 else "1" * 336
@@ -272,6 +303,9 @@ def _child_context(child: Child, db: Session) -> dict:
         "categories": _category_view(report),
         "top_apps": _ranked(report["top_10_apps"], "duration_sec"),
         "top_domains": _ranked(report["top_10_domains"], "queries"),
+        "today_top_apps": _ranked(report.get("today_top_apps", []), "duration_sec"),
+        "today_top_domains": _ranked(report.get("today_top_domains", []), "queries"),
+        "today_blocks": report.get("today_recent_blocks", []),
         "today_slots": matrix[weekday * 48:(weekday + 1) * 48],
         "matrix": matrix,
     }

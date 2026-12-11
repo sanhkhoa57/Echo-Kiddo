@@ -26,6 +26,9 @@ class HeartbeatRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     used_sec: int = Field(ge=0)
+    bonus_sec: int = Field(default=0, ge=0)
+    parent_paused: bool = False
+    parent_pause_remaining_sec: int = Field(default=0, ge=0)
     local_utc: str
     monotonic_sec: float = Field(ge=0.0)
     policy_version: int = Field(ge=0)
