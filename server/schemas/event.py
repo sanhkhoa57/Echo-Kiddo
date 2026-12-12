@@ -11,6 +11,10 @@ _ISO_TS_RE = re.compile(
     r"(?:[Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
 )
 
+# Any name Windows allows for a file ("notepad++.exe", "setup (1).exe"): one refused event makes
+# the whole batch fail with 422, and the agent then resends that batch forever.
+_APP_NAME_RE = re.compile(r'[^<>:"|*\x00-\x1f\x7f]+')
+
 
 def format_utc_ts(dt: datetime) -> str:
     """Format a timezone-aware datetime as canonical fixed-width UTC ISO-8601 (27 chars)."""
@@ -115,7 +119,7 @@ class EventCreate(BaseModel):
         elif event_type in (EventType.APP_START, EventType.APP_STOP, EventType.BLOCKED_APP):
             # Application name: sanitize and keep base filename
             cleaned = cleaned.lower()
-            if not re.match(r"^[\w\-. ]+\.exe$", cleaned, re.IGNORECASE) and not re.match(r"^[\w\-. ]+$", cleaned):
+            if not _APP_NAME_RE.fullmatch(cleaned):
                 raise ValueError("App subject must be a valid executable name.")
 
         return cleaned

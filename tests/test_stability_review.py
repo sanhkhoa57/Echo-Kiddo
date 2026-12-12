@@ -558,3 +558,28 @@ def test_request_for_more_time_overtakes_a_backlog_of_events(tmp_path):
         core.event_buffer.record_event("domain_query", f"site{i}.com", policy_id="1")
     core._handle_request_more_time(15)
     assert core.event_buffer.get_pending_batch(limit=3)[0]["type"] == "unlock_request"
+
+
+# ------------------------------------------------------------------ app names
+def _event(subject, event_type="app_stop", key="k"):
+    from server.schemas.event import EventCreate
+    return EventCreate(idempotency_key=key, ts="2026-12-12T05:00:00Z", device_id="d", child_id="c",
+                       type=event_type, subject=subject, duration_sec=5, policy_id="1")
+
+
+@pytest.mark.parametrize("name", [
+    "notepad++.exe", "setup (1).exe", "don't starve.exe", "game,2.exe", "50% off!.exe", "a=b@c~1.exe",
+    "tiếng việt.exe", "tie\u0302\u0301ng vie\u0323\u0302t.exe", "game™.exe", "[beta] {x}.exe", "helper",
+])
+def test_server_accepts_every_app_name_the_agent_can_send(name):
+    """One refused event blocked the whole batch forever, the child's requests included."""
+    from agent.core.event_buffer import normalize_subject
+    for kind in ("app_start", "app_stop", "blocked_app"):
+        assert _event(normalize_subject(name, kind), kind).subject == name
+
+
+@pytest.mark.parametrize("name", ["c:\\games\\a.exe", "site.com/a.exe", "a.exe?x=1", "a&b.exe", "a#b.exe",
+                                  "http:a.exe", "<b>a.exe", 'a"b.exe', "a|b.exe", "a*.exe", "a\nb.exe", "  "])
+def test_server_still_refuses_paths_urls_and_impossible_file_names(name):
+    with pytest.raises(ValueError):
+        _event(name)
