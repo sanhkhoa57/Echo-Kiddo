@@ -140,6 +140,7 @@ class ScreenTimeManager:
         self.category_used_sec: Dict[str, int] = {}
         self.bonus_sec: int = 0
         self.parent_pause_until_monotonic: float = 0.0
+        self._carry_sec: float = 0.0  # fractions of a second not yet added to the counters
         self.controls_paused_until_monotonic: float = 0.0
 
         # Server sync tracking for ADR-01 (N = 7 days)
@@ -464,7 +465,11 @@ class ScreenTimeManager:
             if not (self.is_parent_paused() or self.is_session_locked or self.manual_lock_active):
                 # Count only if active interaction within 5 minutes and reasonable step
                 if 0 < delta_t <= 10.0 and self.get_idle_seconds() <= 300.0:
-                    add_sec = int(round(delta_t))
+                    # Whole seconds only, but the remainder is kept: rounding every tick lost
+                    # up to a third of the time whenever a tick took 1.4 s instead of 1 s
+                    self._carry_sec += delta_t
+                    add_sec = int(self._carry_sec)
+                    self._carry_sec -= add_sec
                     if add_sec > 0:
                         self.used_total_sec += add_sec
                         cats = set(active_categories or ())

@@ -46,10 +46,12 @@ def get_token_from_request(
     authorization: Annotated[str | None, Header()] = None,
 ) -> str:
     """Extracts JWT token from either ogk_session cookie or Authorization Bearer header."""
-    if ogk_session:
-        return ogk_session
+    # An explicit Bearer header wins: the CSRF check skips requests that carry one, so the
+    # same request must not then be authenticated by the (CSRF-protected) cookie
     if authorization and authorization.startswith("Bearer "):
         return authorization.split(" ", 1)[1]
+    if ogk_session:
+        return ogk_session
     raise HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail="Chưa xác thực danh tính. Vui lòng đăng nhập.",

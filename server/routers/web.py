@@ -586,6 +586,9 @@ def _clear_web_session(request: Request, db: Session, redirect_to: str, status_c
 
 @web_router.get("/logout")
 def logout(request: Request, db: Session = Depends(get_db)):
+    # A link on another site must not be able to sign the parent out
+    if request.headers.get("sec-fetch-site", "same-origin") == "cross-site":
+        return RedirectResponse(url="/dashboard", status_code=status.HTTP_303_SEE_OTHER)
     return _clear_web_session(request, db, "/login", status.HTTP_302_FOUND)
 
 

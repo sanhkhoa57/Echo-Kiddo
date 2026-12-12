@@ -226,6 +226,7 @@ class DnsProxyServer:
         self.conflict_info: Optional[Dict[str, Any]] = None
         self.is_running: bool = False
         # The Windows selector loop dies above 512 sockets: bound what clients can open
+        self.record_events: bool = True
         self._tcp_clients: set = set()
         self._udp_sockets: List[socket.socket] = []
         self._upstream_slots = asyncio.Semaphore(MAX_UPSTREAM_QUERIES)
@@ -365,7 +366,7 @@ class DnsProxyServer:
 
     def _record_event(self, event_type: str, subject: str) -> None:
         """Records an event; a logging failure must never break the DNS answer."""
-        if not self.event_buffer:
+        if not self.event_buffer or not self.record_events:
             return
         try:
             self.event_buffer.record_event(

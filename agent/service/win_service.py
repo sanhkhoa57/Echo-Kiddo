@@ -393,6 +393,9 @@ class OGKServiceCore:
     def _on_tray_ready(self) -> None:
         """Tray confirmed its icon is visible. Resumes protection if we were halted."""
         was_halted = self.session_launcher.is_unprotected_halt
+        if was_halted:
+            self.dns_proxy.record_events = True
+            self.server_client.upload_paused = False
         self._last_tray_poll_monotonic = time.monotonic()
         session_id = getattr(getattr(self, "ipc_handler", None), "last_tray_session_id", None)
         if not self.session_launcher.mark_tray_ready(session_id=session_id):
@@ -415,6 +418,9 @@ class OGKServiceCore:
     def _handle_unprotected_halt(self) -> None:
         """Invoked when Tray UI cannot be displayed after 3 attempts (FR-F5-09)."""
         logger.critical("UNPROTECTED_HALT active: Halting blocking and locking to prevent stealth monitoring.")
+        # Nothing is recorded or sent while the child cannot see the tray icon
+        self.dns_proxy.record_events = False
+        self.server_client.upload_paused = True
         # Release everything OGK changed on the system: adapter DNS and browser DoH policy
         try:
             self.net_guard.restore_original_dns()

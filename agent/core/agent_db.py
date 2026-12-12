@@ -379,7 +379,14 @@ class AgentDatabase:
             """, idempotency_keys)
             # Prune old synced rows (by local enqueue time) so local event_queue stays bounded
             conn.execute("DELETE FROM event_queue WHERE synced = 1 AND created_at_utc < ?;", (cutoff,))
-            return cursor.rowcount
+        self.prune_expired_events()
+        return cursor.rowcount
+
+    def prune_expired_events(self, days: int = 90) -> int:
+        """Retention (F3): nothing older than 90 days stays on the PC, sent or not."""
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+        with self.get_connection() as conn:
+            return conn.execute("DELETE FROM event_queue WHERE created_at_utc < ?;", (cutoff,)).rowcount
 
     def purge_all_events(self) -> int:
         """Purge all events for privacy wipe (PURGE_DATA command)."""

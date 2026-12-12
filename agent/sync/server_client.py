@@ -88,6 +88,8 @@ class AgentServerClient:
         self._refresh_lock: Optional[asyncio.Lock] = None
         self._sync_now_event: Optional[asyncio.Event] = None
         self._server_rejects_live_state: bool = False
+        # Set while the tray is not visible: no data leaves this PC invisibly (F5)
+        self.upload_paused: bool = False
 
         # Pairing identity survives restarts: fill anything not passed in from agent.db
         self.load_saved_credentials()
@@ -477,8 +479,12 @@ class AgentServerClient:
         Uses idempotency_key to prevent duplicate ingestion.
         Returns count of successfully synced events.
         """
-        if not self.event_buffer:
+        if not self.event_buffer or self.upload_paused:
             return 0
+        try:
+            self.event_buffer.db.prune_expired_events()
+        except Exception as e:
+            logger.debug("Event retention sweep failed: %s", e)
 
         batch = self.event_buffer.get_pending_batch(limit=200)
         if not batch:

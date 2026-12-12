@@ -469,3 +469,46 @@ def test_pause_command_rests_every_control(tmp_path):
     assert mgr.are_controls_paused()
     asyncio.run(client._execute_command({"command": "LOCK_NOW", "params": {}}))
     assert not mgr.are_controls_paused() and not mgr.is_parent_paused()
+
+
+# ------------------------------------------------------------------ functional review
+def test_quota_counts_real_time_even_when_ticks_are_slow(tmp_path):
+    clock = {"t": 1000.0}
+    start = datetime(2026, 12, 11, 8, 0, tzinfo=timezone.utc)
+    mgr = ScreenTimeManager(db=AgentDatabase(str(tmp_path / "agent.db")),
+                            mock_idle_fn=lambda: 0.0, local_tz=timezone.utc,
+                            wall_utc_fn=lambda: start + timedelta(seconds=clock["t"] - 1000.0),
+                            monotonic_fn=lambda: clock["t"], elapsed_fn=lambda: clock["t"])
+    mgr.tick()
+    for _ in range(3600):          # an hour of 1.4 s ticks
+        clock["t"] += 1.4
+        mgr.tick()
+    assert abs(mgr.used_total_sec - 3600 * 1.4) <= 2
+
+
+def test_events_older_than_90_days_are_dropped_even_if_never_sent(tmp_path):
+    db = AgentDatabase(str(tmp_path / "agent.db"))
+    old = (datetime.now(timezone.utc) - timedelta(days=91)).isoformat()
+    db.enqueue_event("old", old, "d", "c", "app_stop", "a.exe", 5, "1")
+    with db.get_connection() as conn:
+        conn.execute("UPDATE event_queue SET created_at_utc = ?;", (old,))
+    db.enqueue_event("new", datetime.now(timezone.utc).isoformat(), "d", "c", "app_stop", "b.exe", 5, "1")
+    assert db.prune_expired_events() == 1
+    assert [e["idempotency_key"] for e in db.get_unsynced_events()] == ["new"]
+
+
+def test_nothing_is_recorded_or_sent_while_the_tray_is_hidden(tmp_path):
+    core = win_service.OGKServiceCore(db_path=str(tmp_path / "agent.db"))
+    core.dns_proxy.record_events = True
+    core._handle_unprotected_halt()
+    assert core.dns_proxy.record_events is False and core.server_client.upload_paused is True
+    assert asyncio.run(core.server_client.upload_event_batch()) == 0
+    core.session_launcher.is_unprotected_halt = True
+    core._on_tray_ready()
+    assert core.dns_proxy.record_events is True and core.server_client.upload_paused is False
+
+
+def test_bearer_header_wins_over_a_session_cookie():
+    from server.auth.dependencies import get_token_from_request
+    assert get_token_from_request(None, "cookie-jwt", "Bearer header-jwt") == "header-jwt"
+    assert get_token_from_request(None, "cookie-jwt", None) == "cookie-jwt"
