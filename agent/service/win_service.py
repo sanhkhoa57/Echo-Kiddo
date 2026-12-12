@@ -294,6 +294,9 @@ class OGKServiceCore:
         recorded = self._record_event_safe(
             "unlock_request", f"request_{minutes}m", duration_sec=minutes * 60
         )
+        if recorded:
+            # The child is waiting for an answer: do not hold this back until the next 60 s sync
+            self.server_client.trigger_immediate_sync()
         return {"status": "REQUESTED" if recorded else "NOT_ENROLLED", "minutes": minutes}
 
     def _verify_parent_pin(self, pin: str) -> bool:

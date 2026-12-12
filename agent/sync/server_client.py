@@ -87,6 +87,7 @@ class AgentServerClient:
         self._client_lock: Optional[asyncio.Lock] = None
         self._refresh_lock: Optional[asyncio.Lock] = None
         self._sync_now_event: Optional[asyncio.Event] = None
+        self._sync_loop: Optional[asyncio.AbstractEventLoop] = None
         self._server_rejects_live_state: bool = False
         # Set while the tray is not visible: no data leaves this PC invisibly (F5)
         self.upload_paused: bool = False
@@ -108,6 +109,7 @@ class AgentServerClient:
         self._client_lock = None
         self._refresh_lock = None
         self._sync_now_event = None
+        self._sync_loop = None
         self._tasks.clear()
         self.ws_connected = False
 
@@ -702,9 +704,15 @@ class AgentServerClient:
             self.trigger_immediate_sync()
 
     def trigger_immediate_sync(self) -> None:
-        """Wakes _sync_worker_loop so Dashboard sees updated bonus/pause/usage without waiting 60s."""
-        if self._sync_now_event is not None:
-            self._sync_now_event.set()
+        """Wakes _sync_worker_loop so Dashboard sees updated bonus/pause/usage and the child's
+        requests without waiting 60s. Safe to call from any thread (the tray's IPC thread does)."""
+        loop, event = self._sync_loop, self._sync_now_event
+        if loop is None or event is None:
+            return  # not running yet: the first sync goes out as soon as it starts
+        try:
+            loop.call_soon_threadsafe(event.set)
+        except RuntimeError as e:  # the loop was just closed (service stopping / restarting)
+            logger.debug("Could not wake the sync loop: %s", e)
 
     async def run_websocket_loop(self) -> None:
         """Maintains persistent WebSocket connection for real-time urgent commands (< 5s) with Exponential Backoff + Jitter."""
@@ -812,6 +820,7 @@ class AgentServerClient:
         3, 6, 12 ... s instead of a flat minute, so the dashboard shows the device online
         within seconds of installation."""
         self._sync_now_event = asyncio.Event()
+        self._sync_loop = asyncio.get_running_loop()
         failures = 0
         while self._running:
             if not self.device_id or not self.access_token:

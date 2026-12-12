@@ -162,6 +162,7 @@ def test_command_wakes_the_sync_loop_at_once():
 
     async def _run():
         client._sync_now_event = asyncio.Event()
+        client._sync_loop = asyncio.get_running_loop()
         asyncio.get_running_loop().call_later(0.05, client.trigger_immediate_sync)
         await asyncio.wait_for(client._wait_next_sync(60), timeout=5)
         assert not client._sync_now_event.is_set()
@@ -512,3 +513,48 @@ def test_bearer_header_wins_over_a_session_cookie():
     from server.auth.dependencies import get_token_from_request
     assert get_token_from_request(None, "cookie-jwt", "Bearer header-jwt") == "header-jwt"
     assert get_token_from_request(None, "cookie-jwt", None) == "cookie-jwt"
+
+
+def test_first_request_for_more_time_is_sent_at_once(tmp_path):
+    """It used to wait for the next 60 s sync, so two requests showed up together."""
+    core = win_service.OGKServiceCore(db_path=str(tmp_path / "agent.db"))
+    client = core.server_client
+    client.device_id, client.child_id, client.access_token = "d", "c", "t"
+    client._sync_identity()
+    idle, sent = threading.Event(), threading.Event()
+    uploaded = []
+
+    async def _heartbeat():
+        return {}
+
+    async def _upload():
+        batch = core.event_buffer.get_pending_batch()
+        uploaded.extend(e["type"] for e in batch)
+        core.event_buffer.mark_synced([e["idempotency_key"] for e in batch])
+        (sent if batch else idle).set()
+
+    client.send_heartbeat, client.upload_event_batch = _heartbeat, _upload
+    client._running = True
+    worker = threading.Thread(target=lambda: asyncio.run(client._sync_worker_loop()), daemon=True)
+    worker.start()
+    assert idle.wait(5)
+    time.sleep(0.2)  # the loop is now in its 60 s sleep
+    # Same thread situation as production: the tray's request arrives outside the event loop
+    assert core._handle_request_more_time(15)["status"] == "REQUESTED"
+    assert sent.wait(5), "the request was held back until the next periodic sync"
+    assert uploaded == ["unlock_request"]
+    client.stop()
+    client.trigger_immediate_sync()
+    worker.join(5)
+    assert not worker.is_alive()
+    client.trigger_immediate_sync()  # loop closed: must not raise into the IPC thread
+
+
+def test_request_for_more_time_overtakes_a_backlog_of_events(tmp_path):
+    core = win_service.OGKServiceCore(db_path=str(tmp_path / "agent.db"))
+    core.server_client.device_id, core.server_client.child_id = "d", "c"
+    core.server_client._sync_identity()
+    for i in range(5):
+        core.event_buffer.record_event("domain_query", f"site{i}.com", policy_id="1")
+    core._handle_request_more_time(15)
+    assert core.event_buffer.get_pending_batch(limit=3)[0]["type"] == "unlock_request"

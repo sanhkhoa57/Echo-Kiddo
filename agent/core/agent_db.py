@@ -361,7 +361,7 @@ class AgentDatabase:
                 SELECT idempotency_key, ts, device_id, child_id, type, subject, duration_sec, policy_id
                 FROM event_queue
                 WHERE synced = 0
-                ORDER BY ts ASC
+                ORDER BY type = 'unlock_request' DESC, ts ASC  -- a waiting child goes first
                 LIMIT ?;
             """, (limit,)).fetchall()
             return [dict(r) for r in rows]

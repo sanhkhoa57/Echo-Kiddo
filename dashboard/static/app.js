@@ -694,7 +694,7 @@
 
   /* ---------- Child requests ----------
      Rows are reconciled by request_key, so polling never rebuilds a row that is still pending:
-     focus, in-flight state and the entrance of genuinely new rows all survive the 20 s refresh. */
+     focus, in-flight state and the entrance of genuinely new rows all survive the 5 s refresh. */
   const requestList = $("#requestList");
   const requestStatus = $("#requestStatus");
   const deciding = new Set();  // approve/deny call in flight
@@ -850,7 +850,9 @@
   requestList.textContent = "";
   renderRequests(lastRequests);
   firstRequestRender = false;
-  setInterval(() => { if (!document.hidden) pollRequests(); }, 20000);
+  setInterval(() => { if (!document.hidden) pollRequests(); }, 5000);
+  // Polling rests while the tab is hidden or covered: catch up the moment the parent is back
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) pollRequests(); });
 
   /* ---------- Pairing ---------- */
   const consent = $("#consent"), pairBtn = $("#pairBtn");
