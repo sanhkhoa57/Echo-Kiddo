@@ -682,7 +682,7 @@ class AgentServerClient:
         elif cmd_type == "ADD_TIME_15M":
             bonus_sec = params.get("bonus_seconds", 900)
             if self.screen_time_mgr:
-                self.screen_time_mgr.add_bonus_time(bonus_sec)
+                self.screen_time_mgr.grant_extra_time(self.active_policy, bonus_sec)
 
         elif cmd_type == "PARENT_PAUSE_2H":
             duration = params.get("duration_seconds", 7200)

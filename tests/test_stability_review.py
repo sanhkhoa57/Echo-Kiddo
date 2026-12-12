@@ -583,3 +583,87 @@ def test_server_accepts_every_app_name_the_agent_can_send(name):
 def test_server_still_refuses_paths_urls_and_impossible_file_names(name):
     with pytest.raises(ValueError):
         _event(name)
+
+
+# ------------------------------------------------------------------ approved extra time really unlocks
+def _extra_time_setup(policy):
+    """A child's PC whose clocks the test controls, with the sync client that gets commands."""
+    clock = {"t": 1000.0}
+    start = datetime(2026, 12, 11, 8, 0, tzinfo=timezone.utc)
+    mgr = ScreenTimeManager(mock_idle_fn=lambda: 0.0, local_tz=timezone.utc,
+                            wall_utc_fn=lambda: start + timedelta(seconds=clock["t"] - 1000.0),
+                            monotonic_fn=lambda: clock["t"], elapsed_fn=lambda: clock["t"])
+    client = sc.AgentServerClient(server_url="https://x.invalid", screen_time_mgr=mgr)
+    client.active_policy = policy
+    return clock, mgr, client
+
+
+def _approve(client, command_id):
+    assert asyncio.run(client.handle_command_envelope(_signed(client, command_id))) is True
+
+
+def _policy(limit_min=120, slot="1"):
+    return {"daily_limit_weekday_min": limit_min, "daily_limit_weekend_min": limit_min,
+            "schedule_matrix_7x48": slot * 336}
+
+
+def test_approved_time_opens_a_pc_locked_by_the_schedule_for_15_minutes():
+    policy = _policy(slot="0")
+    clock, mgr, client = _extra_time_setup(policy)
+    assert mgr.evaluate_lock_status(policy)[:2] == (True, "OUTSIDE_ALLOWED_SCHEDULE")
+    _approve(client, "cmd_1")
+    clock["t"] += 14 * 60
+    assert mgr.evaluate_lock_status(policy)[0] is False
+    assert not mgr.are_controls_paused()  # app and website rules still apply
+    clock["t"] += 2 * 60
+    assert mgr.evaluate_lock_status(policy)[:2] == (True, "OUTSIDE_ALLOWED_SCHEDULE")
+
+
+def test_second_approval_extends_the_open_window():
+    policy = _policy(slot="0")
+    clock, mgr, client = _extra_time_setup(policy)
+    _approve(client, "cmd_1")
+    clock["t"] += 5 * 60
+    _approve(client, "cmd_2")
+    clock["t"] += 24 * 60
+    assert mgr.evaluate_lock_status(policy)[0] is False
+    clock["t"] += 2 * 60
+    assert mgr.evaluate_lock_status(policy)[0] is True
+
+
+def test_approved_time_opens_a_pc_the_parent_locked():
+    policy = _policy()
+    _, mgr, client = _extra_time_setup(policy)
+    asyncio.run(client._execute_command({"command": "LOCK_NOW", "params": {}}))
+    assert mgr.evaluate_lock_status(policy)[:2] == (True, "MANUAL_LOCK")
+    _approve(client, "cmd_1")
+    assert mgr.evaluate_lock_status(policy)[0] is False
+
+
+def test_approved_time_is_a_full_15_minutes_after_the_limit_was_lowered():
+    policy = _policy(limit_min=1)
+    clock, mgr, client = _extra_time_setup(policy)
+    mgr.used_total_sec = 40 * 60  # used before the parent lowered the limit
+    mgr.evaluate_lock_status(policy)
+    clock["t"] += 61
+    assert mgr.evaluate_lock_status(policy)[:2] == (True, "DAILY_LIMIT_REACHED")
+    _approve(client, "cmd_1")
+    assert mgr.evaluate_lock_status(policy)[0] is False
+    assert mgr.get_remaining_seconds(policy) == 900
+
+
+def test_approved_time_before_the_limit_is_plain_bonus():
+    policy = _policy()
+    _, mgr, client = _extra_time_setup(policy)
+    _approve(client, "cmd_1")
+    assert mgr.bonus_sec == 900 and not mgr.is_parent_paused()
+    assert mgr.get_remaining_seconds(policy) == 135 * 60
+
+
+def test_parent_pin_opens_the_same_locks(tmp_path):
+    core = win_service.OGKServiceCore(db_path=str(tmp_path / "agent.db"))
+    core.server_client.active_policy = policy = _policy(slot="0")
+    core.screen_time_mgr.set_manual_lock(True)
+    core._grant_parent_override()
+    assert core.screen_time_mgr.evaluate_lock_status(policy)[0] is False
+    assert core.screen_time_mgr.manual_lock_active is False

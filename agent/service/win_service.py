@@ -330,14 +330,7 @@ class OGKServiceCore:
 
     def _grant_parent_override(self, seconds: int = OVERRIDE_BONUS_SEC) -> None:
         """Parent authorised locally: unlock temporarily / add 15 minutes, and log it."""
-        policy = self.server_client.active_policy
-        _, reason, _ = self.screen_time_mgr.evaluate_lock_status(policy)
-        self.screen_time_mgr.set_manual_lock(False)
-        if reason in ("OUTSIDE_ALLOWED_SCHEDULE", "MANUAL_LOCK"):
-            # Extra quota would not lift these locks: open a temporary window instead
-            self.screen_time_mgr.activate_parent_pause(seconds)
-        else:
-            self.screen_time_mgr.add_bonus_time(seconds)
+        self.screen_time_mgr.grant_extra_time(self.server_client.active_policy, seconds)
         self._record_event_safe("override_granted", SYSTEM_SUBJECT, duration_sec=seconds)
 
     def _on_user_activity(self, payload: Dict[str, Any]) -> None:

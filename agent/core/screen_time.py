@@ -514,6 +514,20 @@ class ScreenTimeManager:
             self._persist_state_to_db()
             logger.info("Added %d seconds bonus time. Total bonus: %d", seconds, self.bonus_sec)
 
+    def grant_extra_time(self, policy: Dict[str, Any], seconds: int) -> None:
+        """The parent gave the child more time (approved request, +15 minutes, offline PIN): the
+        PC must really be usable for that long, whatever is locking it now."""
+        matrix = policy_field(policy, "schedule_matrix_7x48", "schedule_matrix", default="")
+        outside_schedule = not self.is_slot_allowed_by_matrix(matrix, self.trusted_now())
+        if self.manual_lock_active or outside_schedule:
+            # Extra quota would not lift these locks: open (or extend) a temporary window instead
+            self.activate_parent_pause(self.get_parent_pause_remaining_seconds() + seconds)
+            self.set_manual_lock(False)
+        else:
+            # Minutes already used beyond the limit must not eat up the extra time
+            overtime = self.used_total_sec - self.get_daily_limit_seconds(policy)
+            self.add_bonus_time(seconds + max(0, overtime))
+
     def set_session_lock(self, locked: bool) -> None:
         """Called when WTS_SESSION_LOCK or WTS_SESSION_UNLOCK is received."""
         with self._lock:
