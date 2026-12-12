@@ -623,7 +623,8 @@ def build_report() -> Path:
     para(doc,
          "Dashboard phụ huynh (tab Hôm nay) hiển thị tờ lịch ngày với số phút đã dùng so với hạn mức, biểu đồ 7 ngày, phân bổ theo "
          "nhóm, top 10 ứng dụng, top 10 tên miền, số lần chặn và danh sách yêu cầu xin thêm giờ với nút Duyệt +15 phút / Từ chối. Duyệt "
-         "sẽ gửi lệnh ADD_TIME_15M, ghi sự kiện override_granted gắn với yêu cầu và ghi audit log. Có nút xuất CSV và nút xóa toàn bộ "
+         "sẽ gửi lệnh ADD_TIME_15M, ghi sự kiện override_granted gắn với yêu cầu và ghi audit log. Nếu máy đang khóa do hết hạn mức, agent "
+         "cộng thêm 15 phút; nếu khóa do ngoài khung giờ hoặc do phụ huynh khóa, agent mở máy tạm 15 phút. Có nút xuất CSV và nút xóa toàn bộ "
          "dữ liệu (xóa trên máy chủ và gửi PURGE_DATA xóa bộ đệm của agent). Tác vụ nền trên máy chủ xóa sự kiện cũ hơn 90 ngày.")
     para(doc,
          "Màn hình \"Hôm nay em đã dùng gì?\" dùng cùng dữ liệu và cùng bố cục với dashboard phụ huynh nhưng viết bằng câu ngắn cho học "

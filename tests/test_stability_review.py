@@ -667,3 +667,35 @@ def test_parent_pin_opens_the_same_locks(tmp_path):
     core._grant_parent_override()
     assert core.screen_time_mgr.evaluate_lock_status(policy)[0] is False
     assert core.screen_time_mgr.manual_lock_active is False
+
+
+# ------------------------------------------------------------------ tray "Xin thêm giờ"
+@pytest.mark.parametrize("answer, tone, heading", [
+    ("REQUESTED", "ok", "Đã gửi yêu cầu xin thêm 15 phút"),
+    ("NOT_ENROLLED", "warn", "Chưa gửi được yêu cầu"),
+    (None, "warn", "Chưa gửi được yêu cầu"),
+])
+def test_menu_request_tells_the_child_and_ignores_repeated_clicks(monkeypatch, answer, tone, heading):
+    from agent.ipc.pipe_protocol import IpcPipeHandler
+    from agent.ui import tray_app
+    sent, shown, started = [], [], []
+    service = IpcPipeHandler(on_request_more_time_fn=lambda m: sent.append(m) or {"status": answer, "minutes": m})
+    app = tray_app.TrayApplication(headless=True, ipc_client=SimpleNamespace(
+        send_envelope=lambda env: service.handle_envelope(env) if answer else sent.append(15)))
+    app.headless = False
+    monkeypatch.setattr(tray_app.threading, "Thread",
+                        lambda target, daemon: SimpleNamespace(start=lambda: started.append(target)))
+
+    def _window(title, head, tone, width):
+        shown.append((tone, head))
+        app.request_more_time_from_menu()  # clicked again while the notice is open
+        raise RuntimeError("no display in tests")
+
+    monkeypatch.setattr(tray_app.ui_theme, "make_window", _window)
+    app.request_more_time_from_menu()
+    app.request_more_time_from_menu()
+    assert len(started) == 1
+    started[0]()
+    assert sent == [15] and shown == [(tone, heading)]
+    app.request_more_time_from_menu()  # closed: the child may ask again later
+    assert len(started) == 2

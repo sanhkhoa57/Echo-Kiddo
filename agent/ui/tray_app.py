@@ -282,6 +282,7 @@ class TrayApplication:
         # Eye rest tracking (20-20-20 rule)
         self.last_eye_break_time: float = time.time()
         self._eye_break_open: bool = False
+        self._request_open: bool = False
 
     def _send(self, envelope: IpcEnvelope):
         """Sends one envelope to OGK-Service; works with send_envelope() or send_request()."""
@@ -303,12 +304,58 @@ class TrayApplication:
         except Exception as e:
             logger.debug("Failed sending TRAY_READY: %s", e)
 
-    def request_more_time(self, minutes: int = 15) -> None:
-        """Sends REQUEST_MORE_TIME to parent via service."""
+    def request_more_time(self, minutes: int = 15) -> str:
+        """Sends REQUEST_MORE_TIME to parent via service. Returns the service's answer
+        ("REQUESTED", "NOT_ENROLLED"), or "" when the service did not answer."""
         try:
-            self._send(IpcEnvelope(msg_type="REQUEST_MORE_TIME", payload={"minutes": minutes}))
+            resp = self._send(IpcEnvelope(msg_type="REQUEST_MORE_TIME", payload={"minutes": minutes}))
+            payload = getattr(resp, "payload", resp)
+            return str(payload.get("status") or "") if isinstance(payload, dict) else ""
         except Exception as e:
             logger.error("Failed requesting more time: %s", e)
+            return ""
+
+    def request_more_time_from_menu(self) -> None:
+        """Tray menu "Xin thêm giờ": sends one request and tells the child what happened.
+        Without an answer the child clicked again and again, and the parent got duplicates."""
+        if self._request_open:
+            return
+        self._request_open = True
+
+        def _popup():
+            status = self.request_more_time(15)
+            if status == "REQUESTED":
+                tone, heading, text = "ok", "Đã gửi yêu cầu xin thêm 15 phút", (
+                    "Em chờ bố mẹ trả lời nhé, không cần bấm lại. "
+                    "Nếu máy đang mất mạng, yêu cầu sẽ tự gửi khi có mạng.")
+            elif status == "NOT_ENROLLED":
+                tone, heading, text = "warn", "Chưa gửi được yêu cầu", (
+                    "Máy này chưa kết nối với bố mẹ. Em nhờ bố mẹ ghép đôi máy trước nhé.")
+            else:
+                tone, heading, text = "warn", "Chưa gửi được yêu cầu", (
+                    f"{APP_NAME} chưa phản hồi. Em đợi một lát rồi thử lại nhé.")
+            if self.headless:
+                logger.info("[HEADLESS MORE TIME] %s | %s", heading, text)
+                return
+            win, body = ui_theme.make_window(f"{APP_NAME} - Xin thêm giờ", heading, tone=tone, width=440)
+            ui_theme.body_text(body, text, wraplength=380, pady=(0, 18))
+            row = tk.Frame(body, bg=ui_theme.PAPER)
+            row.pack(fill="x")
+            btn = ui_theme.PillButton(row, "Em đã hiểu", win.destroy)
+            btn.pack(side="right")
+            btn.focus_set()
+            ui_theme.center(win)
+            win.mainloop()
+
+        def _guarded() -> None:
+            try:
+                _popup()
+            except Exception as e:
+                logger.error("More-time window failed: %s", e)
+            finally:
+                self._request_open = False
+
+        threading.Thread(target=_guarded, daemon=True).start()
 
     # ------------------------------------------------------------------ live status sync
     def poll_session_status(self) -> Optional[Dict[str, Any]]:
@@ -1101,7 +1148,7 @@ def main() -> int:
         icon_img = create_tray_icon_image("active")
         menu = pystray.Menu(
             pystray.MenuItem("Hôm nay em đã dùng gì?", lambda: app.show_transparency_screen()),
-            pystray.MenuItem("Xin thêm giờ", lambda: app.request_more_time(15)),
+            pystray.MenuItem("Xin thêm giờ", lambda: app.request_more_time_from_menu()),
             pystray.MenuItem("Nghỉ mắt 20-20-20", lambda: app.show_eye_break_reminder()),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Trạng thái kết nối", lambda: app.show_connection_status()),
